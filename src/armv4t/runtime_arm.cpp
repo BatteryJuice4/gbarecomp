@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 // runtime_dispatch_miss / runtime_unimplemented_op default-abort
 // implementations live in src/runtime/runtime_arm_default_aborts.cpp
@@ -851,13 +852,68 @@ extern "C" int runtime_has_static_entry(uint32_t pc, int thumb) {
 
 extern "C" void runtime_call_push_return(uint32_t return_pc) {
     uint32_t pc = return_pc & ~1u;
+    // Diagnostic only (GBARECOMP_CALLSTACK_TRACE=1): watch depth's trend to
+    // tell a genuine leak (monotonic growth, never returning to a low-water
+    // mark) apart from legitimate deep-but-bounded recursion.
+    static const bool cs_trace = [] {
+        const char* e = std::getenv("GBARECOMP_CALLSTACK_TRACE");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (cs_trace) {
+        static uint32_t last_reported = 0;
+        static uint32_t high_water = 0;
+        if (g_call_return_depth > high_water) high_water = g_call_return_depth;
+        if (g_call_return_depth >= last_reported + 64u ||
+            g_call_return_depth + 64u <= last_reported) {
+            std::fprintf(stderr,
+                "callstack_trace: depth=%u floor=%u high_water=%u "
+                "push_pc=0x%08X\n",
+                g_call_return_depth, g_call_return_floor, high_water, pc);
+            last_reported = g_call_return_depth;
+        }
+    }
+    // A generated `bl` always pairs push_return with an explicit check-and-
+    // cancel (see the codegen pattern: push, dispatch, then either fall
+    // through on an exact PC match or runtime_call_cancel_return + return),
+    // so ordinary call/return nesting is self-cleaning and rarely gets deep.
+    // Frames that never come back at all are architectural, not a bug in
+    // isolation: a cooperative task/coroutine scheduler (a full
+    // multi-register reload ending in `bx rN`, a pattern several commercial
+    // GBA SDKs use — see game.toml's "coroutine/task-resume trampoline" note
+    // for a traced example) switches to a DIFFERENT logical thread of guest
+    // execution via runtime_dispatch_with_exchange, which has no return-PC
+    // check at all. That thread's own eventual `bx lr`/pop-pc return targets
+    // a PC from ITS OWN call history, which is essentially never still
+    // sitting on the shared shadow stack (the scheduler's and every other
+    // task's frames are on top of it, or it was itself evicted the same
+    // way when it last yielded). Those frames are simply never going to be
+    // matched by should_return again — that's a property of the guest's
+    // scheduler design, not a corruption to detect and special-case here.
+    //
+    // Once the fixed-size shadow stack fills, reclaim the single oldest
+    // (least-recently-pushed, thus least-likely-ever-to-match) entry rather
+    // than aborting a working game: shift the whole window down by one slot
+    // and bring the floor down in lockstep so it still marks the SAME
+    // logical frame boundary afterward. Ordinary short-lived nesting lives
+    // near the top of the window and is never within reach of this — only
+    // entries this stale were already permanently orphaned.
     if (g_call_return_depth >= kCallReturnStackSize) {
-        std::fprintf(stderr,
-                     "runtime_arm: generated call-return stack overflow "
-                     "at return_pc=0x%08X\n",
-                     pc);
-        runtime_trace_dump_recent(96);
-        std::abort();
+        static unsigned long long evictions = 0;
+        ++evictions;
+        if ((evictions & (evictions - 1u)) == 0u) {
+            std::fprintf(stderr,
+                "runtime_arm: call-return shadow stack full (%u); evicting "
+                "oldest entry instead of aborting (eviction #%llu, this "
+                "return_pc=0x%08X) — expected for a guest cooperative task "
+                "switch; see PRINCIPLES.md \"Honest self-healing\".\n",
+                kCallReturnStackSize,
+                evictions, pc);
+        }
+        std::memmove(&g_call_return_stack[0], &g_call_return_stack[1],
+                     (kCallReturnStackSize - 1u) *
+                         sizeof(g_call_return_stack[0]));
+        --g_call_return_depth;
+        if (g_call_return_floor > 0u) --g_call_return_floor;
     }
     g_call_return_stack[g_call_return_depth++] = pc;
     runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc, g_call_return_depth, 1u);

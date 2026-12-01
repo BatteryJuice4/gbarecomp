@@ -85,6 +85,25 @@ std::string g_prog_sha1;
 // forever. Far above any real BIOS/cart subroutine length.
 constexpr std::uint64_t kBridgeIterationCap = 200'000'000ull;
 
+// A NESTED bridge (a normal BL into a missed function, expecting to return
+// to a specific caller) can legitimately wander this many instructions —
+// far more than any real subroutine needs, but well short of the hard cap —
+// before the strict "must reach the exact stop_pc" contract is relaxed to
+// the same heal-to-static escape a top-level/IRQ-continuation bridge always
+// gets (see the loop below). A guest cooperative task/coroutine switch (a
+// full register-context reload ending in `bx rN`, no return-PC check at
+// all — see runtime_call_push_return's comment) can be reached from a
+// nested call just as easily as from a top-level one; when that happens
+// the expected stop_pc is simply never coming, and grinding toward the
+// 200M-instruction abort only delays an inevitable crash. Landing on ANY
+// known static function is always a reasonable place to hand back to
+// native dispatch — the caller's own post-call check (R15 != its pushed
+// return address) already handles "didn't actually reach the expected
+// return point" correctly via runtime_call_cancel_return, so this cannot
+// silently corrupt the call/return accounting; it can only turn a certain
+// abort into a chance to keep running.
+constexpr std::uint64_t kBridgeStuckHealThreshold = 500'000ull;
+
 }  // namespace
 
 namespace gbarecomp {
@@ -637,8 +656,30 @@ extern "C" int runtime_bridge_interpret(uint32_t entry_pc, bool entry_thumb,
         // native so the recompiled intr_main can run its iret (which sets
         // g_irq_iret_depth via runtime_exception_return) and terminate
         // runtime_irq()'s drive loop.
-        if ((irq_cont || top_level) && (cpu.R[15] & ~1u) != entry_pc &&
+        //
+        // A nested bridge (neither of the above) keeps the strict "only the
+        // exact stop_pc counts" contract for the common case — landing on an
+        // unrelated known function mid-flight is normal (an ordinary sub-call
+        // this missed function makes) and must not be mistaken for it having
+        // returned. But once it's run far longer than any real subroutine
+        // plausibly would (kBridgeStuckHealThreshold), the exact stop_pc is
+        // most likely never coming (see the constant's comment — a guest
+        // task/coroutine switch reached from inside a nested call), and the
+        // same heal-to-static escape is strictly better than grinding on to
+        // the hard abort.
+        if ((irq_cont || top_level ||
+             iters > kBridgeStuckHealThreshold) &&
+            (cpu.R[15] & ~1u) != entry_pc &&
             runtime_has_static_entry(cpu.R[15], cpu.thumb ? 1 : 0)) {
+            if (!irq_cont && !top_level && iters > kBridgeStuckHealThreshold) {
+                std::fprintf(stderr,
+                    "runtime_arm: SELF-HEAL nested bridge for 0x%08X gave up "
+                    "on stop_pc=0x%08X after %llu instructions; healing to "
+                    "static at pc=0x%08X instead of grinding toward the hard "
+                    "abort.\n",
+                    entry_pc, stop_pc,
+                    static_cast<unsigned long long>(iters), cpu.R[15]);
+            }
             break;
         }
 
