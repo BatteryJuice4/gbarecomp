@@ -20,6 +20,26 @@ extern "C" int (*g_rom_read16_override)(std::uint32_t, std::uint16_t,
                                          std::uint16_t*) = nullptr;
 extern "C" int (*g_rom_read32_override)(std::uint32_t, std::uint32_t,
                                          std::uint32_t*) = nullptr;
+extern "C" uint32_t runtime_current_pc(void);
+
+namespace {
+// Investigation-only write watch (GBARECOMP_WATCH_ADDR=<hex>). Logs every
+// write whose byte range overlaps [addr, addr+4) with the writer's PC, so a
+// "why does this EWRAM field never change" question can be answered directly
+// instead of guessing at the caller from static disassembly.
+void watch_write(uint32_t addr, uint32_t width, uint32_t value) {
+    static long long watch = -1;
+    if (watch < 0) {
+        const char* w = std::getenv("GBARECOMP_WATCH_ADDR");
+        watch = w ? std::strtol(w, nullptr, 16) : 0;
+    }
+    if (watch == 0) return;
+    uint32_t w = static_cast<uint32_t>(watch);
+    if (addr + width <= w || addr >= w + 4) return;
+    std::fprintf(stderr, "[watch] W%u @ 0x%08X = 0x%08X  pc=0x%08X\n",
+                 width, addr, value, runtime_current_pc());
+}
+}  // namespace
 
 GbaBus::GbaBus() {
     io_dispatch_.set_audio(&audio_);
@@ -335,7 +355,10 @@ void GbaBus::write8(uint32_t addr, uint8_t v) {
     auto off    = resolve_offset(addr, region);
     if (write_observer_ && observe_write(region, off, addr, 1, v)) return;
     switch (region) {
-        case Region::Ewram: ewram_[off] = v; return;
+        case Region::Ewram:
+            watch_write(addr, 1, v);
+            ewram_[off] = v;
+            return;
         case Region::Iwram: iwram_[off] = v; return;
         case Region::Pal:   pal_[off]   = v; return;
         case Region::Vram:
@@ -391,7 +414,10 @@ void GbaBus::write16(uint32_t addr, uint16_t v) {
     auto off    = resolve_offset(addr, region);
     if (write_observer_ && observe_write(region, off, addr, 2, v)) return;
     switch (region) {
-        case Region::Ewram: store_u16(&ewram_[off], v); return;
+        case Region::Ewram:
+            watch_write(addr, 2, v);
+            store_u16(&ewram_[off], v);
+            return;
         case Region::Iwram: store_u16(&iwram_[off], v); return;
         case Region::Pal:   store_u16(&pal_[off], v);   return;
         case Region::Vram:
@@ -445,7 +471,10 @@ void GbaBus::write32(uint32_t addr, uint32_t v) {
     auto off    = resolve_offset(addr, region);
     if (write_observer_ && observe_write(region, off, addr, 4, v)) return;
     switch (region) {
-        case Region::Ewram: store_u32(&ewram_[off], v); return;
+        case Region::Ewram:
+            watch_write(addr, 4, v);
+            store_u32(&ewram_[off], v);
+            return;
         case Region::Iwram: store_u32(&iwram_[off], v); return;
         case Region::Pal:   store_u32(&pal_[off], v);   return;
         case Region::Vram:

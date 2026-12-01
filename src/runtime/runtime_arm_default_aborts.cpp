@@ -45,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace {
@@ -925,6 +926,37 @@ extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
                     std::fprintf(stderr,
                         "runtime_arm: captured live IWRAM at RAM dispatch miss "
                         "pc=0x%08X path=\"%s\"\n", entry_pc, path);
+                }
+            }
+        }
+    }
+    // GBARECOMP_MISS_RAM_DUMP_DIR: unlike the two single-shot captures above
+    // (first-ever RAM miss only), this dumps the live IWRAM or EWRAM region
+    // for EVERY distinct RAM-domain miss address this session, one file per
+    // address, so an offline tool (tools/coverage_scan.py) can byte-diff each
+    // against the ROM to tell a genuine code_copy candidate (the region still
+    // matches ROM bytes at the time of the miss) apart from truly dynamic
+    // content (decompressed/generated at runtime, no ROM match) — the same
+    // judgment call PRINCIPLES.md requires a human make before adding a
+    // code_copy entry, just captured automatically instead of by hand over a
+    // TCP session. Dedup by address: the first sighting is what matters,
+    // since that is the content the recompiler would need to have decoded.
+    if (const char* dump_dir = std::getenv("GBARECOMP_MISS_RAM_DUMP_DIR")) {
+        static std::set<std::uint32_t> dumped_ram_pcs;
+        const bool is_ewram = entry_pc >= 0x02000000u && entry_pc < 0x02040000u;
+        const bool is_iwram = entry_pc >= 0x03000000u && entry_pc < 0x03008000u;
+        if ((is_ewram || is_iwram) && dumped_ram_pcs.insert(entry_pc).second) {
+            if (gba::GbaBus* bus = gbarecomp::active_bus()) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/%s_miss_%08X.bin",
+                              dump_dir, is_ewram ? "ewram" : "iwram", entry_pc);
+                if (std::FILE* f = std::fopen(path, "wb")) {
+                    if (is_ewram) {
+                        std::fwrite(bus->ewram_ptr(), 1, 256 * 1024, f);
+                    } else {
+                        std::fwrite(bus->iwram_ptr(), 1, 32 * 1024, f);
+                    }
+                    std::fclose(f);
                 }
             }
         }
