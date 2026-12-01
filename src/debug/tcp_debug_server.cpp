@@ -674,7 +674,34 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
             emit_error(out, "step_inst callback not wired");
             return;
         }
+        // runtime_should_yield() (runtime_bus_bridge.cpp) can make one
+        // step_once() call return WITHOUT executing a guest instruction at
+        // all — e.g. its once-per-VBlank-start yield in User/System mode,
+        // there purely so a windowed/headless host can present a frame,
+        // poll input, or honor --frames mid-dispatch. That yield is correct
+        // runtime behavior, but it means one "step_inst" call does not
+        // reliably mean "one guest instruction executed": an oracle doing
+        // true single-instruction lockstep (mGBA's emu_step_inst always
+        // executes exactly one) would silently drift out of step by
+        // exactly one call per VBlank elapsed — found by comparing
+        // instruction-level traces against the mGBA oracle, where every
+        // register matched at the reported "divergence" point except PC,
+        // the signature of a step-counting offset rather than a real
+        // behavioral split. ctx.cycles_elapsed aliases the master cycle
+        // counter (runtime.cpp), which only advances via runtime_tick()
+        // inside real instruction execution — unchanged after a no-op
+        // yield — so loop past any no-op yields here, bounded, so a
+        // debugger-facing "one step_inst" always means one real guest
+        // instruction. (The ordinary gameplay step_once() call sites are
+        // untouched — this loop is local to this debug command only.)
+        constexpr int kMaxYieldRetries = 64;
+        uint64_t cyc_before = ctx.cycles_elapsed ? *ctx.cycles_elapsed : 0u;
         bool ok = ctx.step_inst();
+        for (int retry = 0; ok && retry < kMaxYieldRetries; ++retry) {
+            uint64_t cyc_after = ctx.cycles_elapsed ? *ctx.cycles_elapsed : 0u;
+            if (cyc_after != cyc_before) break;  // a real instruction ran
+            ok = ctx.step_inst();
+        }
         if (!ok) step_failed = true;
         // Return PC + CPSR + R0..R14 so the lockstep harness can
         // catch register-level divergence at its true origin (not
@@ -689,6 +716,85 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
                       "{\"ok\":%s,\"pc\":%u,\"frame\":%llu,"
                       "\"cycles\":%u,\"cycles_elapsed\":%llu",
                       ok ? "true" : "false",
+                      static_cast<unsigned>(pc),
+                      static_cast<unsigned long long>(f),
+                      static_cast<unsigned>(ctx.last_step_cycles ?
+                          *ctx.last_step_cycles : 0u),
+                      static_cast<unsigned long long>(ctx.cycles_elapsed ?
+                          *ctx.cycles_elapsed : 0u));
+        body = hdr;
+        if (ctx.recomp_cpu) {
+            for (int i = 0; i < 15; ++i) {
+                char f[48];
+                std::snprintf(f, sizeof(f), ",\"r%d\":%u",
+                              i, static_cast<unsigned>(ctx.recomp_cpu->R[i]));
+                body += f;
+            }
+            char cpsr_field[48];
+            std::snprintf(cpsr_field, sizeof(cpsr_field), ",\"cpsr\":%u",
+                          static_cast<unsigned>(ctx.recomp_cpu->cpsr));
+            body += cpsr_field;
+        } else if (ctx.cpu) {
+            for (int i = 0; i < 15; ++i) {
+                char f[48];
+                std::snprintf(f, sizeof(f), ",\"r%d\":%u",
+                              i, static_cast<unsigned>(ctx.cpu->R[i]));
+                body += f;
+            }
+            uint32_t cpsr = 0;
+            if (ctx.cpu->cpsr.n) cpsr |= 1u << 31;
+            if (ctx.cpu->cpsr.z) cpsr |= 1u << 30;
+            if (ctx.cpu->cpsr.c) cpsr |= 1u << 29;
+            if (ctx.cpu->cpsr.v) cpsr |= 1u << 28;
+            if (ctx.cpu->cpsr.i) cpsr |= 1u << 7;
+            if (ctx.cpu->cpsr.f) cpsr |= 1u << 6;
+            if (ctx.cpu->cpsr.t) cpsr |= 1u << 5;
+            cpsr |= ctx.cpu->cpsr.mode & 0x1Fu;
+            char cpsr_field[48];
+            std::snprintf(cpsr_field, sizeof(cpsr_field), ",\"cpsr\":%u",
+                          static_cast<unsigned>(cpsr));
+            body += cpsr_field;
+        }
+        body += "}";
+        out = body;
+        return;
+    }
+    if (contains("\"step_inst_n\"")) {
+        if (!ctx.step_inst) {
+            emit_error(out, "step_inst callback not wired");
+            return;
+        }
+        // Bulk variant of step_inst for fast binary-search replay (e.g. the
+        // oracle lockstep tools): executes N real guest instructions
+        // server-side (skipping the network round trip per instruction) and
+        // returns only the final state, using the same no-op-yield retry
+        // loop as step_inst so "N" always means N real guest instructions.
+        uint64_t count = 1;
+        extract_uint(req, "\"count\"", count);
+        constexpr int kMaxYieldRetries = 64;
+        bool ok = true;
+        uint64_t executed = 0;
+        for (; ok && executed < count; ++executed) {
+            uint64_t cyc_before = ctx.cycles_elapsed ? *ctx.cycles_elapsed : 0u;
+            ok = ctx.step_inst();
+            for (int retry = 0; ok && retry < kMaxYieldRetries; ++retry) {
+                uint64_t cyc_after = ctx.cycles_elapsed ? *ctx.cycles_elapsed : 0u;
+                if (cyc_after != cyc_before) break;  // a real instruction ran
+                ok = ctx.step_inst();
+            }
+        }
+        if (!ok) step_failed = true;
+        uint32_t pc = ctx.recomp_cpu ? ctx.recomp_cpu->R[15]
+                                      : (ctx.cpu ? ctx.cpu->R[15] : 0u);
+        uint64_t f  = frame_counter(ctx);
+        std::string body;
+        body.reserve(512);
+        char hdr[192];
+        std::snprintf(hdr, sizeof(hdr),
+                      "{\"ok\":%s,\"executed\":%llu,\"pc\":%u,\"frame\":%llu,"
+                      "\"cycles\":%u,\"cycles_elapsed\":%llu",
+                      ok ? "true" : "false",
+                      static_cast<unsigned long long>(executed),
                       static_cast<unsigned>(pc),
                       static_cast<unsigned long long>(f),
                       static_cast<unsigned>(ctx.last_step_cycles ?
