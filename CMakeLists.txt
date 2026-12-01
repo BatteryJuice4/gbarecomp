@@ -1,10 +1,131 @@
 cmake_minimum_required(VERSION 3.20)
 project(gbarecomp C CXX)
 
+option(GBARECOMP_DETAILED_PHASE_PROFILE "Build additional opt-in device phase timers" OFF)
+# Hardware audio owns its internal sample-event windows and the scanline
+# compositor draws in visible front-to-back order: both are the only paths now
+# (exact output, fewer device materializations / less composition work).
+foreach(_removed GBARECOMP_DEVICE_AUDIO_WINDOWS GBARECOMP_ORDERED_SCANLINE_EXPERIMENT)
+    if(DEFINED ${_removed})
+        message(FATAL_ERROR "${_removed} was removed: that path is always used now")
+    endif()
+endforeach()
+option(GBARECOMP_NATIVE_REGIONS "Build bounded native CPU/RAM region experiment" OFF)
+if(DEFINED GBARECOMP_NATIVE_RAM_CODE_VIEWS)
+    message(FATAL_ERROR "GBARECOMP_NATIVE_RAM_CODE_VIEWS was removed: RAM code always borrows its live view per activation")
+endif()
+option(GBARECOMP_NATIVE_DRAW_JOBS "Build native draw-memory ownership experiment" OFF)
+option(GBARECOMP_DEFERRED_HD_EXPERIMENT "Exercise immutable HD jobs with portable readback" OFF)
+option(GBARECOMP_GPU_HD_EXPERIMENT "Render supported immutable HD jobs through resident GPU presentation" OFF)
+if(GBARECOMP_GPU_HD_EXPERIMENT)
+    set_property(SOURCE src/runtime/runtime.cpp src/runtime/host_window.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_GPU_HD_EXPERIMENT=1)
+endif()
+if(GBARECOMP_DEFERRED_HD_EXPERIMENT)
+    set_property(SOURCE src/runtime/runtime.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_DEFERRED_HD_EXPERIMENT=1)
+endif()
+if(GBARECOMP_DETAILED_PHASE_PROFILE)
+    set_property(SOURCE src/runtime/runtime_bus_bridge.cpp src/armv4t/runtime_arm.cpp
+        src/gba/gba_ppu.cpp src/gba/gba_high_resolution.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS GBARECOMP_DETAILED_PHASE_PROFILE=1)
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+
+if(DEFINED GBARECOMP_BIOS_MATH_IMPLEMENTATION)
+    message(FATAL_ERROR "GBARECOMP_BIOS_MATH_IMPLEMENTATION was removed: the BIOS HLE catalog "
+        "(default) includes Div/DivArm/ArcTan2. Use GBARECOMP_BIOS_IMPLEMENTATION=HLE|LLE.")
+endif()
+set(GBARECOMP_BIOS_IMPLEMENTATION "HLE" CACHE STRING
+    "BIOS services: native SWI catalog + firmware IRQ/wait (HLE) or the recompiled real BIOS for everything (LLE)")
+set_property(CACHE GBARECOMP_BIOS_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_BIOS_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_BIOS_IMPLEMENTATION must be LLE or HLE")
+endif()
+
+set(GBARECOMP_MP2K_IMPLEMENTATION "LLE" CACHE STRING
+    "MP2K mixer: guest driver (LLE) or a title-bound native service (HLE; requires a title binding)")
+set_property(CACHE GBARECOMP_MP2K_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_MP2K_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_MP2K_IMPLEMENTATION must be LLE or HLE")
+endif()
+# The engine has no MP2K runtime of its own: HLE only takes effect when a title
+# binds a native service (target property GBARECOMP_NATIVE_SERVICES naming an
+# mp2k service, e.g. MKSC's mksc-mp2k-mono-v1). Refuse a selection that would
+# silently do nothing.
+if(GBARECOMP_MP2K_IMPLEMENTATION STREQUAL "HLE")
+    function(_gbarecomp_require_mp2k_binding)
+        get_property(_targets DIRECTORY "${CMAKE_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_target IN LISTS _targets)
+            get_target_property(_services ${_target} GBARECOMP_NATIVE_SERVICES)
+            if(_services MATCHES "mp2k")
+                return()
+            endif()
+        endforeach()
+        message(FATAL_ERROR "GBARECOMP_MP2K_IMPLEMENTATION=HLE selects nothing: no target in "
+            "${CMAKE_SOURCE_DIR} binds a native MP2K service (GBARECOMP_NATIVE_SERVICES). "
+            "Use LLE, or add the title's MP2K binding.")
+    endfunction()
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _gbarecomp_require_mp2k_binding)
+endif()
+
+set(GBARECOMP_SCANLINE_IMPLEMENTATION "HLE" CACHE STRING
+    "Shared native scanline renderer implementation (LLE or HLE)")
+set_property(CACHE GBARECOMP_SCANLINE_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_SCANLINE_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_SCANLINE_IMPLEMENTATION must be LLE or HLE")
+endif()
+set(GBARECOMP_HD_SAMPLER_IMPLEMENTATION "HLE" CACHE STRING
+    "High-resolution affine sampler: cached surface HLE or direct tiled LLE")
+set_property(CACHE GBARECOMP_HD_SAMPLER_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_HD_SAMPLER_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_HD_SAMPLER_IMPLEMENTATION must be LLE or HLE")
+endif()
+set(GBARECOMP_DMA_RAM_IMPLEMENTATION "HLE" CACHE STRING
+    "Contiguous ordinary-RAM DMA: bulk copy (HLE, default) or one bus access per unit (LLE)")
+set_property(CACHE GBARECOMP_DMA_RAM_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_DMA_RAM_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_DMA_RAM_IMPLEMENTATION must be LLE or HLE")
+endif()
+
+set(GBARECOMP_CPU_TIMING_IMPLEMENTATION "HLE" CACHE STRING
+    "Generated cartridge code timing: block-charged HLE or exact per-instruction LLE (gba_recompile default)")
+set_property(CACHE GBARECOMP_CPU_TIMING_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_CPU_TIMING_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_CPU_TIMING_IMPLEMENTATION must be LLE or HLE")
+endif()
+if(GBARECOMP_CPU_TIMING_IMPLEMENTATION STREQUAL "LLE")
+    message(STATUS "gbarecomp: CPU timing LLE selected: gba_recompile emits exact per-instruction timing")
+endif()
+
+set(GBARECOMP_MEMORY_IMPLEMENTATION "HLE" CACHE STRING
+    "Ordinary RAM access: native backing arrays (HLE) or full bus (LLE)")
+set_property(CACHE GBARECOMP_MEMORY_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_MEMORY_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_MEMORY_IMPLEMENTATION must be LLE or HLE")
+endif()
+set(GBARECOMP_PRESENTATION_IMPLEMENTATION "HLE" CACHE STRING
+    "Host upload: fused native-format color conversion (HLE) or RGB24 (LLE)")
+set_property(CACHE GBARECOMP_PRESENTATION_IMPLEMENTATION PROPERTY STRINGS LLE HLE)
+if(NOT GBARECOMP_PRESENTATION_IMPLEMENTATION MATCHES "^(LLE|HLE)$")
+    message(FATAL_ERROR "GBARECOMP_PRESENTATION_IMPLEMENTATION must be LLE or HLE")
+endif()
+if(GBARECOMP_PRESENTATION_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/runtime/host_window.cpp src/runtime/color_lut.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_NATIVE_PRESENTATION=1)
+endif()
+# The runner's exit path audit names every build selection, including those
+# compiled into other translation units.
+if(GBARECOMP_MP2K_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/runtime/runtime.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS GBARECOMP_MP2K_SELECTION_HLE=1)
+endif()
+if(GBARECOMP_MEMORY_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/runtime/runtime_bus_bridge.cpp src/runtime/runtime.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_NATIVE_MEMORY=1)
+endif()
 
 # Large generated corpora are expensive to rebuild in fresh build trees.
 # Reuse identical objects automatically when ccache/sccache is available, while
@@ -59,6 +180,14 @@ else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# WebAssembly: generated code relies on guaranteed tail calls (runtime_arm.h,
+# GBARECOMP_TAIL_*). Without -mtail-call clang silently ignores musttail, so the
+# header refuses to compile; enable the feature for every target and the link.
+if(EMSCRIPTEN)
+    add_compile_options(-mtail-call)
+    add_link_options(-mtail-call)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SDL2 — soft dependency. When present we build host_window.cpp with the
 # real SDL backend; otherwise it compiles as a no-op stub. CI and headless
@@ -81,6 +210,9 @@ set(GBARECOMP_MINGW_PREFIX_UNIX "/c/msys64/mingw64" CACHE PATH
 option(GBARECOMP_STATIC_RELEASE
     "Statically link SDL2 + the mingw C++ runtime into release exes"
     OFF)
+option(GBARECOMP_SELFHEAL_RECOMPILE_DEFAULT
+    "Enable runtime self-heal overlay compilation by default"
+    ON)
 
 # First-divergence co-simulation oracle (COSIM_ORACLE.md). When ON, compiles the
 # cosim full-state hash + cycle-keyed park/step TCP engine and arms the runtime_tick
@@ -92,6 +224,7 @@ option(GBA_COSIM
     "Build the first-divergence co-simulation oracle (state hash + TCP park/step)"
     OFF)
 
+if(NOT EMSCRIPTEN)
 if(ANDROID AND TARGET SDL2::SDL2)
     # Android applications provide SDL from the parent Gradle/CMake project.
     # Reusing that target keeps SDLActivity's libSDL2.so as the single backend.
@@ -163,6 +296,8 @@ endif()
 
 endif()
 
+endif() # NOT EMSCRIPTEN: never discover host SDL for wasm
+
 if(GBARECOMP_STATIC_RELEASE)
     # NOTE: -static / -static-libgcc / -static-libstdc++ MUST be set
     # via -DCMAKE_EXE_LINKER_FLAGS at configure time (see package_release.ps1).
@@ -211,7 +346,20 @@ function(gbarecomp_stage_mingw_runtime target_name)
     endforeach()
 endfunction()
 
-set(ARM_RECOMP_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/arm-recomp-core")
+set(ARM_RECOMP_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/arm-recomp-core" CACHE PATH
+    "ARM frontend source root")
+set(RECOMP_SHARED_CORE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/shared-cores" CACHE PATH
+    "Pinned shared service source root (override for coordinated integration builds)")
+foreach(provider IN ITEMS mod persistence audio input diagnostics presentation)
+    set(provider_root "${RECOMP_SHARED_CORE_ROOT}/recomp-${provider}-core")
+    if(NOT EXISTS "${provider_root}/CMakeLists.txt")
+        message(FATAL_ERROR "Missing shared provider ${provider_root}; initialize recursive submodules or set RECOMP_SHARED_CORE_ROOT")
+    endif()
+    add_subdirectory("${provider_root}" "${CMAKE_CURRENT_BINARY_DIR}/shared-${provider}" EXCLUDE_FROM_ALL)
+endforeach()
+add_library(gbarecomp_shared_audio_headers INTERFACE)
+target_include_directories(gbarecomp_shared_audio_headers INTERFACE
+    "${RECOMP_SHARED_CORE_ROOT}/recomp-audio-core/include")
 include("${ARM_RECOMP_CORE_DIR}/cmake/ArmRecompCore.cmake")
 arm_recomp_core_sources(GBA_ARM_RECOMP_CORE_SOURCES armv4t_gba)
 arm_recomp_core_include_dirs(GBA_ARM_RECOMP_CORE_INCLUDE_DIRS armv4t_gba)
@@ -219,12 +367,23 @@ arm_recomp_core_include_dirs(GBA_ARM_RECOMP_CORE_INCLUDE_DIRS armv4t_gba)
 add_library(gbarecomp_armv4t STATIC
     ${GBA_ARM_RECOMP_CORE_SOURCES}
     src/armv4t/runtime_arm.cpp
+    src/armv4t/runtime_stats.cpp
     src/armv4t/symbol_lookup.cpp
 )
 target_include_directories(gbarecomp_armv4t PUBLIC
     src/armv4t
     ${GBA_ARM_RECOMP_CORE_INCLUDE_DIRS})
 set_property(TARGET gbarecomp_armv4t PROPERTY POSITION_INDEPENDENT_CODE ON)
+if(GBARECOMP_NATIVE_REGIONS)
+    if(NOT GBARECOMP_CPU_TIMING_IMPLEMENTATION STREQUAL "LLE")
+        message(FATAL_ERROR "GBARECOMP_NATIVE_REGIONS is superseded by block CPU timing (the default); "
+            "it only applies to the exact GBARECOMP_CPU_TIMING_IMPLEMENTATION=LLE emission")
+    endif()
+    target_compile_definitions(gbarecomp_armv4t PUBLIC GBARECOMP_NATIVE_REGIONS=1)
+endif()
+# RAM-placed generated code checks its live bytes through a view borrowed once
+# per activation (exact; measured cheaper than the out-of-line per-instruction lookup).
+target_compile_definitions(gbarecomp_armv4t PUBLIC GBARECOMP_NATIVE_RAM_CODE_VIEWS=1)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # recompile_core — function discovery + per-function codegen, as a LIBRARY.
@@ -235,13 +394,18 @@ set_property(TARGET gbarecomp_armv4t PROPERTY POSITION_INDEPENDENT_CODE ON)
 # ─────────────────────────────────────────────────────────────────────────────
 add_library(gbarecomp_recompile_core STATIC
     src/recompile/function_finder.cpp
+    src/recompile/callback_discovery.cpp
     src/recompile/emit_function.cpp
+    src/recompile/ram_templates.cpp
     src/recompile/codegen_shards.cpp
     src/recompile/dispatch_table_entries.cpp
 )
 target_include_directories(gbarecomp_recompile_core PUBLIC src/recompile)
 target_link_libraries(gbarecomp_recompile_core PUBLIC gbarecomp_armv4t)
 set_property(TARGET gbarecomp_recompile_core PROPERTY POSITION_INDEPENDENT_CODE ON)
+if(GBARECOMP_CPU_TIMING_IMPLEMENTATION STREQUAL "LLE")
+    target_compile_definitions(gbarecomp_recompile_core PUBLIC GBARECOMP_CPU_TIMING_EXACT=1)
+endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # gba — GBA-specific bus, IO, IRQ, DMA, timers, PPU, audio, input, save, BIOS.
@@ -250,17 +414,24 @@ set_property(TARGET gbarecomp_recompile_core PROPERTY POSITION_INDEPENDENT_CODE 
 add_library(gbarecomp_gba STATIC
     src/gba/gba_memory.cpp
     src/gba/gba_bus.cpp
+    src/gba/gba_waitstates.cpp
     src/gba/gba_matrix_memory.cpp
     src/gba/gba_io.cpp
+    src/gba/gba_serial_device.cpp
+    src/gba/gba_link_hub.cpp
+    src/gba/gba_wireless.cpp
+    src/gba/gba_simulation_state.cpp
     src/gba/gba_irq.cpp
     src/gba/gba_dma.cpp
     src/gba/gba_timers.cpp
     src/gba/gba_ppu.cpp
+    src/gba/gba_high_resolution.cpp
     src/gba/gba_audio.cpp
     src/gba/mod_audio.cpp
     src/gba/gba_m4a.cpp
     src/gba/audio_shadow.cpp
     src/gba/mp2k_shadow.cpp
+    src/gba/mp2k_native.cpp
     src/gba/gba_input.cpp
     src/gba/gba_save.cpp
     src/gba/gba_gpio.cpp
@@ -274,6 +445,18 @@ add_library(gbarecomp_gba STATIC
     src/gba/crc32.cpp
 )
 target_include_directories(gbarecomp_gba PUBLIC src/gba)
+if(GBARECOMP_NATIVE_DRAW_JOBS)
+    target_compile_definitions(gbarecomp_gba PUBLIC GBARECOMP_NATIVE_DRAW_JOBS=1)
+endif()
+if(GBARECOMP_HD_SAMPLER_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/gba/gba_high_resolution.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_HD_SAMPLER_HLE=1)
+endif()
+if(GBARECOMP_SCANLINE_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/gba/gba_ppu.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_SCANLINE_HLE=1)
+endif()
+if(GBARECOMP_DMA_RAM_IMPLEMENTATION STREQUAL "HLE")
+    target_compile_definitions(gbarecomp_gba PUBLIC GBARECOMP_DMA_RAM_HLE=1)
+endif()
 # src/debug for snapshot.h — the save-state SnapshotWriter/Reader are
 # header-only, so this is an include-path dependency only (gbarecomp_gba
 # does NOT link gbarecomp_debug; that would invert the layering).
@@ -291,20 +474,7 @@ target_include_directories(gbarecomp_heal_gate PUBLIC src/runtime)
 target_link_libraries(gbarecomp_heal_gate PUBLIC gbarecomp_gba)
 set_property(TARGET gbarecomp_heal_gate PROPERTY POSITION_INDEPENDENT_CODE ON)
 
-set(GBARECOMP_HOST_STACK_RESERVE_BYTES "16777216" CACHE STRING
-    "Host stack reserve for Windows game executables that link gbarecomp_runtime")
-
-function(gbarecomp_target_link_host_stack target_name scope)
-    if(MSVC)
-        target_link_options(${target_name} ${scope}
-            "/STACK:${GBARECOMP_HOST_STACK_RESERVE_BYTES}")
-    elseif(CMAKE_EXECUTABLE_SUFFIX STREQUAL ".exe" AND
-           (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR
-            CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
-        target_link_options(${target_name} ${scope}
-            "LINKER:--stack,${GBARECOMP_HOST_STACK_RESERVE_BYTES}")
-    endif()
-endfunction()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/GbaRuntimeTargets.cmake")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # runtime — what game binaries link against. Dispatch, host glue.
@@ -314,9 +484,18 @@ option(GBARECOMP_ENABLE_MODS
     OFF)
 
 add_library(gbarecomp_runtime STATIC
+    src/runtime/multiplayer_config.cpp
+    src/runtime/multiplayer_session.cpp
+    src/runtime/multiplayer_slice.cpp
     src/runtime/runtime.cpp
+    src/runtime/host_capture.cpp
+    src/runtime/mod_rom_data.cpp
+    src/runtime/cartridge_mod_state.cpp
+    src/runtime/codebreaker_memory.cpp
+    src/runtime/diagnostic_replay.cpp
     src/runtime/save_config.cpp
     src/runtime/bios_hle.cpp
+    src/runtime/bios_interrupt_hle.cpp
     src/runtime/generated_dispatch.cpp
     src/runtime/runtime_bus_bridge.cpp
     src/runtime/arm_cpu_bridge.cpp
@@ -326,8 +505,12 @@ add_library(gbarecomp_runtime STATIC
     # Trusted function-entry hooks are always linked: opted-in generated code
     # must work even when the package catalog itself is disabled.
     src/runtime/mod_function_hooks.cpp
+    # Declarative mod cheats: always linked so the runner's frame hook builds
+    # in mod-disabled games too (it is then simply never armed).
+    src/runtime/codebreaker.cpp
     src/runtime/host_platform.cpp
-    src/runtime/host_window.cpp
+    src/runtime/touch_input.cpp
+    src/runtime/mobile_platform.cpp
     src/runtime/color_lut.cpp
     src/runtime/asset_picker.cpp
     # Production abort stubs for runtime_dispatch_miss +
@@ -339,7 +522,27 @@ add_library(gbarecomp_runtime STATIC
     # tracked empty stub; locally generated BIOS output is selected as a unit.
 )
 gbarecomp_target_link_host_stack(gbarecomp_runtime INTERFACE)
+# Optional bounded cartridge import. Other platforms keep their raw-ROM path.
+option(GBARECOMP_ROM_ARCHIVES "Read ZIP/RAR/7z ROM containers with libarchive" OFF)
+add_library(gbarecomp_rom_input STATIC src/runtime/rom_input.cpp)
+target_link_libraries(gbarecomp_runtime PUBLIC gbarecomp_rom_input)
+if(GBARECOMP_ROM_ARCHIVES)
+    # Older releases have known RAR5/7z reader faults. Do not silently use an
+    # old system decoder when the cartridge importer is enabled.
+    find_package(LibArchive 3.8.11 REQUIRED)
+    target_link_libraries(gbarecomp_rom_input PUBLIC LibArchive::LibArchive)
+    target_compile_definitions(gbarecomp_rom_input PRIVATE GBARECOMP_ROM_ARCHIVES=1)
+endif()
+if(GBARECOMP_BIOS_IMPLEMENTATION STREQUAL "LLE")
+    target_compile_definitions(gbarecomp_runtime PRIVATE GBARECOMP_BIOS_LLE=1)
+endif()
 if(GBARECOMP_ENABLE_MODS)
+    add_executable(codebreaker_memory_tests
+        tests/runtime/codebreaker_memory_test.cpp src/runtime/codebreaker.cpp
+        src/runtime/codebreaker_memory.cpp src/runtime/cartridge_mod_state.cpp
+        src/debug/mod_state.cpp)
+    target_include_directories(codebreaker_memory_tests PRIVATE src/runtime src/debug)
+    add_test(NAME codebreaker_memory_tests COMMAND codebreaker_memory_tests)
     target_sources(gbarecomp_runtime PRIVATE src/runtime/mod_runtime.cpp)
     target_compile_definitions(gbarecomp_runtime PUBLIC
         GBARECOMP_ENABLE_MODS=1)
@@ -381,10 +584,44 @@ else()
     target_sources(gbarecomp_runtime PRIVATE
         src/runtime/generated_bios/bios_dispatch_stub.cpp)
     message(STATUS "gbarecomp: BIOS recompiled output absent — placeholder dispatch only. "
-                   "Run `build/gba_recompile.exe --bios bios/gba_bios.bin` "
-                   "to populate.")
+                   "Run `build/gba_recompile.exe --bios bios/gba_bios.bin "
+                   "--config bios/gba_bios.toml --out ${GBARECOMP_GENERATED_BIOS_DIR}` "
+                   "to populate the selected directory with the audited BIOS configuration.")
+endif()
+if(GBARECOMP_SCANLINE_IMPLEMENTATION STREQUAL "HLE")
+    set_property(SOURCE src/runtime/runtime.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBARECOMP_SCANLINE_HLE=1)
 endif()
 target_include_directories(gbarecomp_runtime PUBLIC src/runtime)
+option(GBARECOMP_WEB_HOST "Build the browser HostWindow backend" OFF)
+if(EMSCRIPTEN AND NOT GBARECOMP_WEB_HOST)
+    message(FATAL_ERROR
+        "Emscripten builds require -DGBARECOMP_WEB_HOST=ON; use "
+        "packaging/web/build_web.sh for the supported browser bundle")
+endif()
+if(GBARECOMP_WEB_HOST AND NOT EMSCRIPTEN)
+    message(FATAL_ERROR "GBARECOMP_WEB_HOST requires Emscripten")
+endif()
+if(EMSCRIPTEN)
+    include(cmake/web_host_link_options.cmake)
+    gbarecomp_web_host_link_options(GBARECOMP_WEB_HOST_LINK_OPTIONS)
+    string(JOIN "\n" GBARECOMP_WEB_HOST_LINK_OPTIONS_RSP
+        ${GBARECOMP_WEB_HOST_LINK_OPTIONS})
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gbarecomp_web_host_link_options.rsp"
+        "${GBARECOMP_WEB_HOST_LINK_OPTIONS_RSP}\n")
+endif()
+if(EMSCRIPTEN AND GBARECOMP_RUNTIME_UI_ROOT)
+    message(FATAL_ERROR "The SDL_Renderer2 runtime UI is unavailable on wasm; use the HTML host controls")
+endif()
+if(GBARECOMP_WEB_HOST)
+    target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
+    target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_WEB_HOST=1)
+    message(STATUS "gbarecomp: host_backend=web")
+else()
+    target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window.cpp)
+endif()
+
+target_sources(gbarecomp_runtime PRIVATE src/runtime/hd_gpu_renderer.cpp)
+
 if(GBARECOMP_RUNTIME_UI_ROOT AND
    EXISTS "${GBARECOMP_RUNTIME_UI_ROOT}/src/recomp_runtime_ui.h")
     target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_RUNTIME_UI=1)
@@ -399,6 +636,11 @@ if(GBARECOMP_RUNTIME_UI_ROOT AND
             GBARECOMP_MOD_UI=1)
     endif()
     if(GBARECOMP_SDL2_OK)
+        if(EXISTS "${GBARECOMP_RUNTIME_UI_ROOT}/src/consoles/gba/gba_pad_binds.h")
+            target_sources(gbarecomp_runtime PRIVATE
+                "${GBARECOMP_RUNTIME_UI_ROOT}/src/common/pad_binds.c")
+            target_compile_definitions(gbarecomp_runtime PRIVATE GBARECOMP_GBA_PAD_BINDS=1)
+        endif()
         # The runtime owns the SDL_Renderer2 adapter; the game's existing
         # game_launcher_ui target supplies the one shared ImGui core and SDL2
         # platform backend. The central helper is idempotent, preventing
@@ -414,10 +656,17 @@ endif()
 # worktree root even
 # when a game project (MinishCapRecomp) pulls us in via add_subdirectory.
 target_compile_definitions(gbarecomp_runtime PRIVATE
-    GBARECOMP_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    GBARECOMP_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    GBARECOMP_SELFHEAL_RECOMPILE_DEFAULT=$<BOOL:${GBARECOMP_SELFHEAL_RECOMPILE_DEFAULT}>)
 target_link_libraries(gbarecomp_runtime PUBLIC
     gbarecomp_gba gbarecomp_debug gbarecomp_recompile_core
     gbarecomp_heal_gate)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The runtime itself owns worker threads and dlopen. Consumers that omit
+    # the launcher must not rely on its unrelated transitive dependencies.
+    find_package(Threads REQUIRED)
+    target_link_libraries(gbarecomp_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 set_property(TARGET gbarecomp_runtime PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(GBARECOMP_SDL2_OK)
     target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_HAVE_SDL2)
@@ -439,7 +688,9 @@ endif()
 add_library(gbarecomp_debug STATIC
     src/debug/tcp_debug_server.cpp
     src/debug/trace_ring.cpp
+    src/debug/file_replace.cpp
     src/debug/snapshot.cpp
+    src/debug/replay_writer.cpp
     src/debug/mod_state.cpp
     src/debug/ws_provenance.cpp
     src/debug/ws_sidecar.cpp
@@ -453,6 +704,24 @@ target_include_directories(gbarecomp_debug PUBLIC src/debug)
 target_include_directories(gbarecomp_debug PRIVATE src/runtime)
 target_link_libraries(gbarecomp_debug PUBLIC gbarecomp_gba)
 set_property(TARGET gbarecomp_debug PROPERTY POSITION_INDEPENDENT_CODE ON)
+# Engine revision stamped into diagnostic replays (docs/DIAGNOSTIC_REPLAY.md),
+# regenerated every build so a replay always names the compiled engine.
+# Release scripts building from a copied tree without .git set
+# GBARECOMP_ENGINE_REVISION explicitly.
+set(GBARECOMP_ENGINE_REVISION "" CACHE STRING
+    "Override the engine revision recorded in diagnostic replays")
+set(GBARECOMP_REVISION_HEADER
+    "${CMAKE_CURRENT_BINARY_DIR}/gbarecomp_generated/engine_revision.h")
+add_custom_target(gbarecomp_engine_revision ALL
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+        -DOUT=${GBARECOMP_REVISION_HEADER}
+        -DOVERRIDE=${GBARECOMP_ENGINE_REVISION}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/engine_revision.cmake
+    BYPRODUCTS ${GBARECOMP_REVISION_HEADER}
+    COMMENT "gbarecomp engine revision")
+add_dependencies(gbarecomp_runtime gbarecomp_engine_revision)
+target_include_directories(gbarecomp_runtime PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/gbarecomp_generated")
 if(WIN32 OR MSYS)
     target_link_libraries(gbarecomp_debug PUBLIC ws2_32)
 endif()
@@ -466,28 +735,6 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # tools — small CLI utilities. Each is a separate executable.
 # ─────────────────────────────────────────────────────────────────────────────
-function(target_link_gbarecomp_runtime_stack target_name)
-    # The four archives are mutually recursive, so a single-pass linker needs an
-    # explicit group. The gate is the LINKER, not the platform: this used to test
-    # MINGW OR MSYS, which left native Linux -- GNU ld, but neither of those --
-    # taking the plain-list branch and failing to link the test executables:
-    #
-    #   runtime_arm.cpp: undefined reference to `overlay_try_dispatch'
-    #   runtime_arm.cpp: undefined reference to `kBiosDispatchTable'
-    #
-    # Apple's ld64 and MSVC resolve archive cycles without help (and ld64 rejects
-    # --start-group outright), so they take the plain list.
-    if(APPLE OR MSVC)
-        target_link_libraries(${target_name} PRIVATE
-            gbarecomp_armv4t gbarecomp_gba gbarecomp_runtime gbarecomp_debug)
-    else()
-        target_link_libraries(${target_name} PRIVATE
-            -Wl,--start-group
-            gbarecomp_armv4t gbarecomp_gba gbarecomp_runtime gbarecomp_debug
-            -Wl,--end-group)
-    endif()
-endfunction()
-
 function(add_gbarecomp_runtime_stack_test target_name source_file)
     add_executable(${target_name}
         ${source_file}
@@ -497,28 +744,43 @@ function(add_gbarecomp_runtime_stack_test target_name source_file)
     add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()
 
+include(cmake/GbaLinkProbe.cmake)
+
 add_executable(gba_scan tools/gba_scan/main.cpp)
 target_link_libraries(gba_scan PRIVATE gbarecomp_armv4t gbarecomp_gba)
 
 # A local toml++ checkout remains useful for offline development, but it is
 # intentionally ignored.  Fresh clones/worktrees must still be able to build
-# gba_recompile, so resolve the pinned upstream dependency into the build tree
+# gba_recompile, so the pinned upstream dependency is cloned into the build tree
 # when the local single-header checkout is absent.
+#
+# The clone is a build step of the three targets that include toml++, not a
+# configure step: only gba_recompile and its config tests parse TOML, and a game
+# project that adds gbarecomp to build its runtime must configure and build
+# without network (Flatpak sandboxes, offline machines). Passing
+# -DGBARECOMP_TOMLPP_INCLUDE_DIR=<dir> also builds the recompiler offline.
 find_path(GBARECOMP_TOMLPP_INCLUDE_DIR
     NAMES toml.hpp
     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlpp"
     NO_DEFAULT_PATH)
+set(GBARECOMP_TOMLPP_DEPENDENCY "")
 if(NOT GBARECOMP_TOMLPP_INCLUDE_DIR)
-    include(FetchContent)
-    set(TOMLPLUSPLUS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(TOMLPLUSPLUS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(tomlplusplus
+    include(ExternalProject)
+    set(_gbarecomp_tomlpp_src "${CMAKE_CURRENT_BINARY_DIR}/_deps/tomlplusplus-src")
+    ExternalProject_Add(gbarecomp_tomlplusplus
         GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
-        GIT_TAG 30172438cee64926dc41fdd9c11fb3ba5b2ba9de)
-    FetchContent_MakeAvailable(tomlplusplus)
-    set(GBARECOMP_TOMLPP_INCLUDE_DIR "${tomlplusplus_SOURCE_DIR}")
+        GIT_TAG 30172438cee64926dc41fdd9c11fb3ba5b2ba9de
+        SOURCE_DIR "${_gbarecomp_tomlpp_src}"
+        UPDATE_DISCONNECTED TRUE
+        CONFIGURE_COMMAND ""
+        BUILD_COMMAND ""
+        INSTALL_COMMAND ""
+        TEST_COMMAND ""
+        EXCLUDE_FROM_ALL TRUE)
+    set(GBARECOMP_TOMLPP_INCLUDE_DIR "${_gbarecomp_tomlpp_src}")
+    set(GBARECOMP_TOMLPP_DEPENDENCY gbarecomp_tomlplusplus)
     message(STATUS
-        "gbarecomp: fetched pinned toml++ v3.4.0 for gba_recompile")
+        "gbarecomp: toml++ v3.4.0 is fetched when gba_recompile is built")
 else()
     message(STATUS
         "gbarecomp: using local toml++ at ${GBARECOMP_TOMLPP_INCLUDE_DIR}")
@@ -531,6 +793,9 @@ target_include_directories(gba_recompile PRIVATE
     tools/gba_recompile
     src/armv4t
     "${GBARECOMP_TOMLPP_INCLUDE_DIR}")
+if(GBARECOMP_TOMLPP_DEPENDENCY)
+    add_dependencies(gba_recompile ${GBARECOMP_TOMLPP_DEPENDENCY})
+endif()
 target_link_libraries(gba_recompile PRIVATE
     gbarecomp_recompile_core gbarecomp_armv4t gbarecomp_gba)
 
@@ -642,6 +907,66 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 enable_testing()
 
+# The loader consumes the exact asset snapshot validated by the picker.
+add_executable(boot_asset_tests
+    tests/runtime/boot_asset_test.cpp src/runtime/asset_picker.cpp
+    src/runtime/host_platform.cpp
+    src/gba/gba_bios.cpp src/gba/sha1.cpp src/gba/crc32.cpp)
+target_include_directories(boot_asset_tests PRIVATE src)
+target_link_libraries(boot_asset_tests PRIVATE gbarecomp_rom_input)
+# A broken cache regression must fail rather than open a native picker in CI.
+target_compile_definitions(boot_asset_tests PRIVATE GBARECOMP_TEST_NO_ASSET_DIALOGS=1)
+if(WIN32)
+    target_link_libraries(boot_asset_tests PRIVATE comdlg32 user32 winmm)
+endif()
+add_test(NAME boot_asset_tests COMMAND boot_asset_tests)
+if(GBARECOMP_ROM_ARCHIVES)
+    add_executable(rom_input_tests tests/runtime/rom_input_test.cpp
+        src/runtime/asset_picker.cpp src/runtime/host_platform.cpp
+        src/gba/sha1.cpp src/gba/crc32.cpp)
+    target_include_directories(rom_input_tests PRIVATE src)
+    target_compile_definitions(rom_input_tests PRIVATE GBARECOMP_TEST_NO_ASSET_DIALOGS=1)
+    target_link_libraries(rom_input_tests PRIVATE gbarecomp_rom_input)
+    if(WIN32)
+        target_link_libraries(rom_input_tests PRIVATE comdlg32 user32 winmm)
+    endif()
+    add_test(NAME rom_input_tests COMMAND rom_input_tests
+        "${CMAKE_CURRENT_BINARY_DIR}/rom-input-fixture")
+endif()
+
+add_executable(link_tests tests/link/test_main.cpp
+    tests/heal_gate/runtime_stubs.cpp src/runtime/multiplayer_config.cpp)
+target_include_directories(link_tests PRIVATE src/runtime)
+target_link_libraries(link_tests PRIVATE gbarecomp_gba)
+add_test(NAME link_tests COMMAND link_tests)
+
+# Browser protocol tests exercise the production JS with controlled host APIs.
+# Node is optional; native engine builds do not require browser tooling.
+find_program(GBARECOMP_NODE_EXECUTABLE NAMES node nodejs)
+if(GBARECOMP_NODE_EXECUTABLE)
+    foreach(web_test IN ITEMS host_unit host_lifecycle host_input host_touch audio_worklet
+                              save_mount save_bootstrap asset_store bootstrap)
+        add_test(NAME web_${web_test}_tests
+            COMMAND ${GBARECOMP_NODE_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/${web_test}_test.js)
+        set_tests_properties(web_${web_test}_tests PROPERTIES TIMEOUT 15)
+    endforeach()
+    add_test(NAME web_config_bootstrap_tests
+        COMMAND ${GBARECOMP_NODE_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/tests/web_config_bootstrap_test.js)
+endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME consumer_tools_contract
+        COMMAND ${Python3_EXECUTABLE} -m unittest discover
+            -s ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools -p test_consumer_*.py)
+    add_test(NAME consumer_notice_contract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_collect_licenses.py)
+    add_test(NAME web_runtime_config_tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/tests/test_web_runtime_config.py)
+endif()
+
 # Portable packaging generation is a Unix-only shell path. Register its smoke
 # test when the small validation toolchain is available, while keeping ordinary
 # engine builds independent of packaging-only host packages.
@@ -666,6 +991,16 @@ if(UNIX)
 endif()
 
 if(GBARECOMP_ENABLE_MODS)
+    add_executable(cartridge_mod_state_tests
+        tests/mod_runtime/cartridge_state_test.cpp
+        src/runtime/cartridge_mod_state.cpp src/debug/mod_state.cpp)
+    target_include_directories(cartridge_mod_state_tests PRIVATE src/runtime src/debug)
+    add_test(NAME cartridge_mod_state_tests COMMAND cartridge_mod_state_tests)
+    add_executable(mod_rom_data_tests
+        tests/mod_runtime/rom_data_test.cpp
+        src/runtime/mod_rom_data.cpp src/gba/sha1.cpp)
+    target_include_directories(mod_rom_data_tests PRIVATE src/runtime src/gba)
+    add_test(NAME mod_rom_data_tests COMMAND mod_rom_data_tests)
     add_executable(mod_runtime_tests
         tests/mod_runtime/test_main.cpp
         # The runtime's foreign-background publication API owns only the
@@ -673,6 +1008,7 @@ if(GBARECOMP_ENABLE_MODS)
         # PPU by providing its otherwise PPU-owned storage symbol.
         tests/mod_runtime/ppu_provider_stub.cpp
         src/runtime/mod_runtime.cpp
+        src/runtime/codebreaker.cpp
         src/runtime/mod_function_hooks.cpp
         src/runtime/asset_picker.cpp
         src/runtime/host_platform.cpp
@@ -681,17 +1017,67 @@ if(GBARECOMP_ENABLE_MODS)
         src/gba/sha1.cpp)
     target_include_directories(mod_runtime_tests PRIVATE
         src/runtime src/gba src/armv4t)
+    target_link_libraries(mod_runtime_tests PRIVATE gbarecomp_rom_input)
+    if(GBARECOMP_ROM_ARCHIVES)
+        target_compile_definitions(mod_runtime_tests PRIVATE GBARECOMP_TEST_ROM_ARCHIVES=1)
+    endif()
     if(WIN32 OR MSYS)
         target_link_libraries(mod_runtime_tests PRIVATE comdlg32 user32 winmm)
     endif()
     add_test(NAME mod_runtime_tests COMMAND mod_runtime_tests)
+    if(EXISTS "${GBARECOMP_RUNTIME_UI_ROOT}/src/recomp_launcher.h")
+        add_executable(mod_resource_ui_tests
+            tests/mod_runtime/resource_ui_test.cpp
+            tests/mod_runtime/ppu_provider_stub.cpp
+            src/runtime/codebreaker.cpp src/runtime/mod_function_hooks.cpp
+            src/runtime/asset_picker.cpp src/runtime/host_platform.cpp
+            src/gba/mod_audio.cpp src/gba/crc32.cpp src/gba/sha1.cpp)
+        target_compile_definitions(mod_resource_ui_tests PRIVATE
+            GBARECOMP_MOD_UI=1 GBARECOMP_TEST_NO_ASSET_DIALOGS=1)
+        target_include_directories(mod_resource_ui_tests PRIVATE
+            src/runtime src/gba src/armv4t "${GBARECOMP_RUNTIME_UI_ROOT}/src")
+        target_link_libraries(mod_resource_ui_tests PRIVATE gbarecomp_rom_input)
+        if(WIN32 OR MSYS)
+            target_link_libraries(mod_resource_ui_tests PRIVATE comdlg32 user32 winmm)
+        endif()
+        add_test(NAME mod_resource_ui_tests COMMAND mod_resource_ui_tests)
+        add_executable(mod_diagnostics_ui_tests
+            tests/mod_runtime/diagnostics_ui_test.cpp
+            tests/mod_runtime/ppu_provider_stub.cpp
+            src/runtime/codebreaker.cpp src/runtime/mod_function_hooks.cpp
+            src/runtime/asset_picker.cpp src/runtime/host_platform.cpp
+            src/gba/mod_audio.cpp src/gba/crc32.cpp src/gba/sha1.cpp)
+        target_compile_definitions(mod_diagnostics_ui_tests PRIVATE
+            GBARECOMP_MOD_UI=1 GBARECOMP_TEST_NO_ASSET_DIALOGS=1)
+        target_include_directories(mod_diagnostics_ui_tests PRIVATE
+            src/runtime src/gba src/armv4t "${GBARECOMP_RUNTIME_UI_ROOT}/src")
+        target_link_libraries(mod_diagnostics_ui_tests PRIVATE gbarecomp_rom_input)
+        if(WIN32 OR MSYS)
+            target_link_libraries(mod_diagnostics_ui_tests PRIVATE comdlg32 user32 winmm)
+        endif()
+        add_test(NAME mod_diagnostics_ui_tests COMMAND mod_diagnostics_ui_tests)
+    endif()
 endif()
+
+add_executable(codebreaker_tests
+    tests/runtime/codebreaker_test.cpp
+    src/runtime/codebreaker.cpp)
+target_include_directories(codebreaker_tests PRIVATE src/runtime)
+add_test(NAME codebreaker_tests COMMAND codebreaker_tests)
 
 add_executable(mod_audio_tests
     tests/mod_audio/test_main.cpp
     src/gba/mod_audio.cpp)
 target_include_directories(mod_audio_tests PRIVATE src/gba)
 add_test(NAME mod_audio_tests COMMAND mod_audio_tests)
+
+add_executable(suspend_guard_tests tests/runtime/suspend_guard_test.cpp src/gba/sha1.cpp)
+target_include_directories(suspend_guard_tests PRIVATE src/runtime)
+add_test(NAME suspend_guard_tests COMMAND suspend_guard_tests)
+
+add_executable(file_replace_tests tests/debug/file_replace_test.cpp)
+target_link_libraries(file_replace_tests PRIVATE gbarecomp_debug)
+add_test(NAME file_replace_tests COMMAND file_replace_tests)
 
 add_executable(mod_state_tests tests/mod_state/test_main.cpp)
 target_include_directories(mod_state_tests PRIVATE src/debug)
@@ -727,6 +1113,9 @@ target_include_directories(config_overlay_smoke PRIVATE
     "${GBARECOMP_TOMLPP_INCLUDE_DIR}")
 target_link_libraries(config_overlay_smoke PRIVATE
     gbarecomp_recompile_core gbarecomp_armv4t gbarecomp_gba)
+if(GBARECOMP_TOMLPP_DEPENDENCY)
+    add_dependencies(config_overlay_smoke ${GBARECOMP_TOMLPP_DEPENDENCY})
+endif()
 add_test(NAME config_overlay_smoke COMMAND config_overlay_smoke)
 
 # Decomp symbol importer: synthetic readelf + link-map fixtures through
@@ -745,6 +1134,26 @@ add_executable(function_finder_tests tests/recompile/function_finder_test.cpp)
 target_link_libraries(function_finder_tests PRIVATE gbarecomp_recompile_core)
 add_test(NAME function_finder_tests COMMAND function_finder_tests)
 
+add_executable(ram_templates_tests tests/recompile/ram_templates_test.cpp)
+target_link_libraries(ram_templates_tests PRIVATE gbarecomp_recompile_core)
+add_test(NAME ram_templates_tests COMMAND ram_templates_tests)
+
+add_executable(runtime_coverage_tests tests/runtime/runtime_coverage_test.cpp)
+# This small fixture does not pull run_game; rescan runtime after armv4t so
+# one-pass archive linkers can find the runtime-owned BIOS dispatch table.
+target_link_libraries(runtime_coverage_tests PRIVATE
+    gbarecomp_runtime gbarecomp_armv4t gbarecomp_runtime)
+add_test(NAME runtime_coverage_tests COMMAND runtime_coverage_tests)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME strict_interpreter_tests COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/strict_interpreter_test.py"
+        "$<TARGET_FILE:runtime_coverage_tests>")
+endif()
+
+add_executable(link_branch_tests tests/recompile/link_branch_test.cpp)
+target_link_libraries(link_branch_tests PRIVATE gbarecomp_recompile_core)
+add_test(NAME link_branch_tests COMMAND link_branch_tests)
+
 add_executable(codegen_shards_tests tests/recompile/codegen_shards_test.cpp)
 target_link_libraries(codegen_shards_tests PRIVATE gbarecomp_recompile_core)
 add_test(NAME codegen_shards_tests COMMAND codegen_shards_tests)
@@ -756,11 +1165,111 @@ target_include_directories(recompile_config_tests PRIVATE
     tools/gba_recompile src/recompile src/armv4t
     "${GBARECOMP_TOMLPP_INCLUDE_DIR}")
 target_link_libraries(recompile_config_tests PRIVATE gbarecomp_gba)
+if(GBARECOMP_TOMLPP_DEPENDENCY)
+    add_dependencies(recompile_config_tests ${GBARECOMP_TOMLPP_DEPENDENCY})
+endif()
 add_test(NAME recompile_config_tests COMMAND recompile_config_tests)
 
 add_executable(audio_drc_tests tests/runtime/audio_drc_test.cpp)
 target_include_directories(audio_drc_tests PRIVATE src/runtime)
 add_test(NAME audio_drc_tests COMMAND audio_drc_tests)
+
+# Independent whole-bridge oracle producer. Build explicitly and use --emit
+# against a separately built reference to compare PCM and pointer-free state.
+add_executable(audio_drc_window_corpus EXCLUDE_FROM_ALL
+    tests/runtime/audio_drc_window_corpus.c)
+target_include_directories(audio_drc_window_corpus PRIVATE src/runtime)
+if(NOT WIN32)
+    target_link_libraries(audio_drc_window_corpus PRIVATE m)
+endif()
+
+add_executable(audio_playback_tests tests/runtime/audio_playback_test.cpp)
+target_compile_definitions(audio_playback_tests PRIVATE
+    GBARECOMP_TEST_DEVICE_AUDIO_WINDOWS=1)
+target_include_directories(audio_playback_tests PRIVATE src/debug)
+target_link_libraries(audio_playback_tests PRIVATE gbarecomp_gba)
+add_test(NAME audio_playback_tests COMMAND audio_playback_tests)
+
+add_executable(web_audio_dsp_tests
+    tests/runtime/web_audio_dsp_test.cpp
+    src/runtime/host_web_audio_dsp.cpp)
+target_include_directories(web_audio_dsp_tests PRIVATE src/runtime)
+add_test(NAME web_audio_dsp_tests COMMAND web_audio_dsp_tests)
+
+add_executable(color_lut_tests
+    tests/runtime/color_lut_test.cpp
+    src/runtime/color_lut.cpp)
+target_include_directories(color_lut_tests PRIVATE src/runtime)
+add_test(NAME color_lut_tests COMMAND color_lut_tests)
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME netplay_optimization_identity
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/netplay/optimization_identity_test.py"
+            --cmake "${CMAKE_COMMAND}" --generator "${CMAKE_GENERATOR}"
+            --compiler "${CMAKE_CXX_COMPILER}" --make-program "${CMAKE_MAKE_PROGRAM}"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/optimization-identity-test")
+endif()
+if(GBARECOMP_SDL2_OK)
+    add_executable(stereo_audio_stream_tests tests/runtime/stereo_audio_stream_test.cpp)
+    target_include_directories(stereo_audio_stream_tests PRIVATE src/runtime ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(stereo_audio_stream_tests PRIVATE ${SDL2_LIBRARIES})
+    add_test(NAME stereo_audio_stream_tests COMMAND stereo_audio_stream_tests)
+    # A standalone SDK fixture: title-supplied ImGui/launcher libraries are
+    # intentionally unnecessary for exercising the host audio implementation.
+    if(NOT GBARECOMP_RUNTIME_UI_ROOT)
+        add_executable(host_stereo_tests tests/runtime/host_stereo_test.cpp tools/bios_smoke/dispatch_stub.cpp)
+        target_include_directories(host_stereo_tests PRIVATE src/debug ${SDL2_INCLUDE_DIRS})
+        target_link_gbarecomp_runtime_stack(host_stereo_tests)
+        add_test(NAME host_stereo_tests COMMAND host_stereo_tests "${CMAKE_CURRENT_BINARY_DIR}/host-stereo-test")
+        set_tests_properties(host_stereo_tests PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_executable(presentation_upload_tests
+        tests/runtime/presentation_upload_test.cpp src/runtime/color_lut.cpp)
+    target_include_directories(presentation_upload_tests PRIVATE src/runtime ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(presentation_upload_tests PRIVATE ${SDL2_LIBRARIES})
+    add_test(NAME presentation_upload_tests COMMAND presentation_upload_tests)
+endif()
+
+add_executable(diagnostic_capture_tests tests/runtime/diagnostic_capture_test.cpp)
+target_include_directories(diagnostic_capture_tests PRIVATE src/gba src/runtime src/armv4t)
+target_link_libraries(diagnostic_capture_tests PRIVATE gbarecomp_gba)
+add_test(NAME diagnostic_capture_tests_disabled COMMAND diagnostic_capture_tests --disabled)
+add_test(NAME diagnostic_capture_tests_enabled COMMAND diagnostic_capture_tests --enabled)
+
+# Diagnostic replay capture/playback (docs/DIAGNOSTIC_REPLAY.md) against a
+# synthetic deterministic machine, plus the bounded background writer.
+add_executable(diagnostic_replay_tests
+    tests/runtime/diagnostic_replay_test.cpp
+    src/runtime/diagnostic_replay.cpp
+    src/debug/replay_writer.cpp)
+target_include_directories(diagnostic_replay_tests PRIVATE src/runtime src/debug)
+find_package(Threads REQUIRED)
+target_link_libraries(diagnostic_replay_tests PRIVATE Threads::Threads)
+add_test(NAME diagnostic_replay_tests COMMAND diagnostic_replay_tests)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME diagnostic_replay_args_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/diagnostic_replay_args_test.py")
+endif()
+# Host-stack budget guard — pure pthread/stack logic, links only
+# src/runtime/mobile_platform.cpp.
+add_executable(stack_guard_tests
+    tests/runtime/stack_guard_test.cpp
+    src/runtime/mobile_platform.cpp)
+target_include_directories(stack_guard_tests PRIVATE src/runtime)
+find_package(Threads REQUIRED)
+target_link_libraries(stack_guard_tests PRIVATE Threads::Threads)
+add_test(NAME stack_guard_tests COMMAND stack_guard_tests)
+
+# FramePacer banked-frame throttling — wall-clock pacing, links only
+# src/runtime/host_platform.cpp.
+add_executable(pacer_tests
+    tests/runtime/pacer_test.cpp
+    src/runtime/host_platform.cpp)
+target_include_directories(pacer_tests PRIVATE src/runtime)
+if(WIN32)
+    target_link_libraries(pacer_tests PRIVATE winmm)
+endif()
+add_test(NAME pacer_tests COMMAND pacer_tests)
 
 # Self-heal proposal clustering — pure logic, links only the standalone
 # clustering TU (no runtime/bus/overlay dependencies).
@@ -770,9 +1279,39 @@ add_executable(selfheal_cluster_test
 target_include_directories(selfheal_cluster_test PRIVATE src/runtime)
 add_test(NAME selfheal_cluster_test COMMAND selfheal_cluster_test)
 
+add_executable(selfheal_persistence_test tests/selfheal/persistence_test.cpp
+    tools/bios_smoke/dispatch_stub.cpp)
+target_include_directories(selfheal_persistence_test PRIVATE src/runtime)
+target_link_gbarecomp_runtime_stack(selfheal_persistence_test)
+add_test(NAME selfheal_persistence_test COMMAND selfheal_persistence_test)
+
+add_executable(selfheal_overlay_symbols_test tests/selfheal/overlay_symbols_test.cpp)
+target_include_directories(selfheal_overlay_symbols_test PRIVATE src/runtime src/armv4t)
+add_test(NAME selfheal_overlay_symbols_test COMMAND selfheal_overlay_symbols_test)
+
 add_executable(interpreter_smoke tests/armv4t/interpreter_smoke.cpp)
 target_link_libraries(interpreter_smoke PRIVATE gbarecomp_armv4t)
 add_test(NAME interpreter_smoke COMMAND interpreter_smoke)
+
+add_executable(tail_dispatch_tests
+    tests/armv4t/tail_dispatch_test.cpp
+    tests/codegen/stubs.cpp
+    src/gba/gba_waitstates.cpp)
+target_include_directories(tail_dispatch_tests PRIVATE tests/codegen src/gba)
+target_link_libraries(tail_dispatch_tests PRIVATE gbarecomp_armv4t)
+add_test(NAME tail_dispatch_tests COMMAND tail_dispatch_tests)
+
+add_executable(swi_snapshot_tests tests/armv4t/swi_snapshot_test.cpp
+    tools/bios_smoke/dispatch_stub.cpp)
+target_include_directories(swi_snapshot_tests PRIVATE src/armv4t src/debug src/gba)
+target_link_gbarecomp_runtime_stack(swi_snapshot_tests)
+add_test(NAME swi_snapshot_tests COMMAND swi_snapshot_tests)
+
+add_executable(bios_irq_hle_tests tests/runtime/bios_irq_hle_test.cpp
+    tools/bios_smoke/dispatch_stub.cpp)
+target_include_directories(bios_irq_hle_tests PRIVATE src/armv4t src/gba src/runtime)
+target_link_gbarecomp_runtime_stack(bios_irq_hle_tests)
+add_test(NAME bios_irq_hle_tests COMMAND bios_irq_hle_tests)
 
 add_executable(armv4t_tests tests/armv4t/test_main.cpp)
 target_link_libraries(armv4t_tests PRIVATE gbarecomp_armv4t)
@@ -783,8 +1322,151 @@ target_link_libraries(thumb_tests PRIVATE gbarecomp_armv4t)
 add_test(NAME thumb_tests COMMAND thumb_tests)
 
 add_gbarecomp_runtime_stack_test(bus_tests tests/bus/test_main.cpp)
+
+add_executable(draw_memory_tests tests/ppu/draw_memory_test.cpp)
+target_include_directories(draw_memory_tests PRIVATE src/gba)
+add_test(NAME draw_memory_tests COMMAND draw_memory_tests)
+if(GBARECOMP_NATIVE_DRAW_JOBS)
+    add_gbarecomp_runtime_stack_test(draw_memory_bus_tests tests/ppu/draw_memory_bus_test.cpp)
+    if(GBARECOMP_SDL2_OK)
+        add_executable(native_gpu_jobs_tests EXCLUDE_FROM_ALL
+            tests/ppu/native_gpu_jobs_test.cpp src/runtime/hd_gpu_renderer.cpp src/runtime/color_lut.cpp)
+        target_include_directories(native_gpu_jobs_tests PRIVATE src/runtime ${SDL2_INCLUDE_DIRS})
+        target_compile_definitions(native_gpu_jobs_tests PRIVATE SDL_MAIN_HANDLED=1 GBARECOMP_HAVE_SDL2=1)
+        target_link_libraries(native_gpu_jobs_tests PRIVATE gbarecomp_gba ${SDL2_LIBRARIES})
+        # Deliberate hardware qualification under the shared capacity pool,
+        # never an automatic visible/default CTest launch.
+    endif()
+endif()
+
+# The SDK original-code differential gate takes an owner-provided cartridge;
+# the test embeds no cartridge/BIOS data and skips when no input is supplied.
+add_executable(mp2k_native_tests tests/gba/mp2k_native_test.cpp)
+target_link_libraries(mp2k_native_tests PRIVATE gbarecomp_gba gbarecomp_armv4t)
+
+# Independent original firmware oracle; the private BIOS is supplied locally,
+# never embedded in the executable or repository. The fixture owns a minimal
+# memory bridge so it tests the actual HLE service without scheduler timing.
+add_executable(bios_fast_set_tests
+    tests/runtime/bios_fast_set_test.cpp src/runtime/bios_hle.cpp)
+target_include_directories(bios_fast_set_tests PRIVATE src/runtime src/armv4t src/gba)
+target_sources(bios_fast_set_tests PRIVATE tests/runtime/bios_hle_test_stubs.cpp)
+target_link_libraries(bios_fast_set_tests PRIVATE gbarecomp_armv4t)
+set(GBARECOMP_BIOS_COPY_TEST_BIOS "" CACHE FILEPATH "Local canonical BIOS for native CpuFastSet contract")
+if(GBARECOMP_BIOS_COPY_TEST_BIOS)
+    add_test(NAME bios_fast_set_contract COMMAND bios_fast_set_tests "${GBARECOMP_BIOS_COPY_TEST_BIOS}")
+else()
+    add_test(NAME bios_fast_set_contract COMMAND bios_fast_set_tests)
+endif()
+set_tests_properties(bios_fast_set_contract PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(bios_math_tests
+    tests/runtime/bios_math_test.cpp src/runtime/bios_hle.cpp)
+target_include_directories(bios_math_tests PRIVATE src/runtime src/armv4t src/gba)
+target_sources(bios_math_tests PRIVATE tests/runtime/bios_hle_test_stubs.cpp)
+add_test(NAME bios_math_tests COMMAND bios_math_tests)
+add_executable(bios_native_math_tests
+    tests/runtime/bios_native_math_test.cpp src/runtime/bios_hle.cpp)
+target_include_directories(bios_native_math_tests PRIVATE src/runtime src/armv4t src/gba)
+target_sources(bios_native_math_tests PRIVATE tests/runtime/bios_hle_test_stubs.cpp)
+target_link_libraries(bios_native_math_tests PRIVATE gbarecomp_armv4t)
+set(GBARECOMP_BIOS_MATH_TEST_BIOS "" CACHE FILEPATH "Local canonical BIOS for the BIOS HLE math contract")
+if(GBARECOMP_BIOS_MATH_TEST_BIOS)
+    add_test(NAME bios_native_math_contract COMMAND bios_native_math_tests "${GBARECOMP_BIOS_MATH_TEST_BIOS}")
+else()
+    add_test(NAME bios_native_math_contract COMMAND bios_native_math_tests)
+endif()
+set_tests_properties(bios_native_math_contract PROPERTIES SKIP_RETURN_CODE 77)
+set(GBARECOMP_MP2K_TEST_ROM "" CACHE FILEPATH "Owner-provided MKSC USA ROM for native mixer contract checks")
+if(GBARECOMP_MP2K_TEST_ROM)
+    add_test(NAME mp2k_native_contract COMMAND mp2k_native_tests "${GBARECOMP_MP2K_TEST_ROM}")
+else()
+    add_test(NAME mp2k_native_contract COMMAND mp2k_native_tests)
+endif()
+set_tests_properties(mp2k_native_contract PROPERTIES SKIP_RETURN_CODE 77)
+
+# Mixed local-CPU/RAM regions: authored instructions only, no ROM/BIOS input.
+# Exercise exact prefix settlement as well as the complete admitted operation.
+add_executable(gen_native_region_tests EXCLUDE_FROM_ALL tests/codegen/gen_native_region_tests.cpp)
+target_link_libraries(gen_native_region_tests PRIVATE gbarecomp_recompile_core)
+set(NATIVE_REGION_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/native_region_tests_generated")
+set(NATIVE_REGION_TEST_SOURCE "${NATIVE_REGION_TEST_DIR}/n02_generated.inc")
+file(MAKE_DIRECTORY "${NATIVE_REGION_TEST_DIR}")
+add_custom_command(OUTPUT "${NATIVE_REGION_TEST_SOURCE}"
+    COMMAND gen_native_region_tests "${NATIVE_REGION_TEST_SOURCE}"
+    DEPENDS gen_native_region_tests
+    VERBATIM)
+add_executable(native_region_tests
+    tests/codegen/native_region_test.cpp "${NATIVE_REGION_TEST_SOURCE}")
+target_include_directories(native_region_tests PRIVATE "${NATIVE_REGION_TEST_DIR}")
+target_link_libraries(native_region_tests PRIVATE gbarecomp_armv4t)
+add_test(NAME native_region_contract COMMAND native_region_tests)
+
+add_gbarecomp_runtime_stack_test(bridge_iret_tests tests/runtime/bridge_iret_test.cpp)
+if(GBARECOMP_NATIVE_REGIONS)
+    add_gbarecomp_runtime_stack_test(native_region_admission_tests tests/runtime/native_region_admission_test.cpp)
+    set_tests_properties(native_region_admission_tests PROPERTIES SKIP_RETURN_CODE 77)
+    add_gbarecomp_runtime_stack_test(native_region_function_tests tests/runtime/native_region_function_test.cpp)
+    target_sources(native_region_function_tests PRIVATE "${NATIVE_REGION_TEST_SOURCE}")
+    target_include_directories(native_region_function_tests PRIVATE "${NATIVE_REGION_TEST_DIR}")
+    set_tests_properties(native_region_function_tests PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+add_gbarecomp_runtime_stack_test(high_resolution_tests tests/ppu/high_resolution_test.cpp)
+add_gbarecomp_runtime_stack_test(native_draw_reuse_tests tests/ppu/native_draw_reuse_test.cpp)
+add_gbarecomp_runtime_stack_test(native_ram_code_view_tests tests/runtime/native_ram_code_view_test.cpp)
+add_executable(emit_ram_code_view_fixture EXCLUDE_FROM_ALL tests/codegen/emit_ram_code_view_fixture.cpp)
+target_link_libraries(emit_ram_code_view_fixture PRIVATE gbarecomp_recompile_core)
+set(RAM_CODE_VIEW_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/native_ram_code_view_fixture.cpp")
+add_custom_command(OUTPUT "${RAM_CODE_VIEW_FIXTURE}"
+    COMMAND $<TARGET_FILE:emit_ram_code_view_fixture> "${RAM_CODE_VIEW_FIXTURE}"
+    DEPENDS emit_ram_code_view_fixture
+    VERBATIM)
+add_gbarecomp_runtime_stack_test(native_ram_code_view_function_tests "${RAM_CODE_VIEW_FIXTURE}")
+set_tests_properties(native_ram_code_view_function_tests PROPERTIES SKIP_RETURN_CODE 77)
+# The oracle's reference build configures -DGBARECOMP_SCANLINE_UNORDERED_REFERENCE=ON to
+# compile the original unordered composition; no player build uses it.
+if(GBARECOMP_SCANLINE_UNORDERED_REFERENCE)
+    set_property(SOURCE src/gba/gba_ppu.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS GBARECOMP_SCANLINE_UNORDERED_REFERENCE=1)
+endif()
+# Deliberate separate-build oracle: stdout is a binary canonical-state corpus
+# (about0.8GB), not routine CTest text. Build/run reference and candidate
+# explicitly and compare the complete streams under a shared QA reservation.
+add_executable(ordered_scanline_corpus EXCLUDE_FROM_ALL
+    tests/ppu/ordered_scanline_corpus.cpp tools/bios_smoke/dispatch_stub.cpp)
+target_include_directories(ordered_scanline_corpus PRIVATE src/gba src/debug src/armv4t src/runtime src/link)
+target_link_gbarecomp_runtime_stack(ordered_scanline_corpus)
+
+# Explicit full-byte expanded/provider corpus; it emits a large canonical
+# stream for an independent original/candidate comparison, never default CTest.
+add_executable(ordered_wide_scanline_corpus EXCLUDE_FROM_ALL
+    tests/ppu/ordered_wide_scanline_corpus.cpp tools/bios_smoke/dispatch_stub.cpp)
+target_include_directories(ordered_wide_scanline_corpus PRIVATE src/gba src/debug src/armv4t src/runtime src/link)
+target_link_gbarecomp_runtime_stack(ordered_wide_scanline_corpus)
+add_executable(high_resolution_jobs_tests tests/ppu/high_resolution_jobs_test.cpp src/gba/gba_high_resolution.cpp)
+target_include_directories(high_resolution_jobs_tests PRIVATE src/gba)
+add_test(NAME high_resolution_jobs_tests COMMAND high_resolution_jobs_tests)
+add_executable(high_resolution_limits_tests tests/ppu/high_resolution_limits_test.cpp)
+target_link_libraries(high_resolution_limits_tests PRIVATE gbarecomp_gba)
+add_test(NAME high_resolution_limits_tests COMMAND high_resolution_limits_tests)
+
+add_executable(high_resolution_gpu_tests EXCLUDE_FROM_ALL tests/ppu/high_resolution_gpu_test.cpp
+    src/runtime/hd_gpu_renderer.cpp src/runtime/color_lut.cpp src/gba/gba_high_resolution.cpp)
+target_include_directories(high_resolution_gpu_tests PRIVATE src/gba src/runtime)
+target_compile_definitions(high_resolution_gpu_tests PRIVATE SDL_MAIN_HANDLED=1)
+if(GBARECOMP_SDL2_OK)
+    target_compile_definitions(high_resolution_gpu_tests PRIVATE GBARECOMP_HAVE_SDL2=1)
+    target_include_directories(high_resolution_gpu_tests PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(high_resolution_gpu_tests PRIVATE ${SDL2_LIBRARIES})
+endif()
+# Hardware execution is deliberate and guarded, rather than an unattended
+# default CTest launch which could interfere with another console's benchmark.
+add_gbarecomp_runtime_stack_test(vertical_obj_tests tests/ppu/vertical_obj_test.cpp)
 add_gbarecomp_runtime_stack_test(dma_tests tests/dma/test_main.cpp)
+add_gbarecomp_runtime_stack_test(dma_bulk_tests tests/dma/bulk_test_main.cpp)
 add_gbarecomp_runtime_stack_test(timer_tests tests/timers/test_main.cpp)
+add_gbarecomp_runtime_stack_test(device_audio_window_tests tests/runtime/device_audio_window_test.cpp)
+target_compile_definitions(device_audio_window_tests PRIVATE
+    GBARECOMP_TEST_DEVICE_AUDIO_WINDOWS=1)
 
 add_executable(gpio_tests tests/gpio/test_main.cpp)
 target_link_libraries(gpio_tests PRIVATE gbarecomp_gba)
@@ -801,12 +1483,18 @@ add_test(NAME irq_tests COMMAND irq_tests)
 add_executable(ppu_smoke_tests tests/ppu_smoke/test_main.cpp)
 target_include_directories(ppu_smoke_tests PRIVATE src/runtime src/debug)
 target_link_libraries(ppu_smoke_tests PRIVATE gbarecomp_gba)
-if(MSVC)
-    target_link_options(ppu_smoke_tests PRIVATE /STACK:16777216)
-elseif(MINGW OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "MSYS")
-    target_link_options(ppu_smoke_tests PRIVATE -Wl,--stack,16777216)
-endif()
+gbarecomp_target_link_host_stack(ppu_smoke_tests PRIVATE)
 add_test(NAME ppu_smoke_tests COMMAND ppu_smoke_tests)
+add_executable(ui_layer_tests tests/ppu/ui_layers_test.cpp)
+target_include_directories(ui_layer_tests PRIVATE src/runtime src/debug)
+target_link_libraries(ui_layer_tests PRIVATE gbarecomp_gba)
+gbarecomp_target_link_host_stack(ui_layer_tests PRIVATE)
+add_test(NAME ui_layer_tests COMMAND ui_layer_tests)
+
+add_executable(ppu_text_span_tests tests/ppu/text_span_contract.cpp)
+target_link_libraries(ppu_text_span_tests PRIVATE gbarecomp_gba)
+gbarecomp_target_link_host_stack(ppu_text_span_tests PRIVATE)
+add_test(NAME ppu_text_span_tests COMMAND ppu_text_span_tests)
 
 add_executable(save_config_tests
     tests/runtime/save_config_test.cpp
@@ -815,9 +1503,52 @@ target_include_directories(save_config_tests PRIVATE src/runtime)
 target_link_libraries(save_config_tests PRIVATE gbarecomp_gba)
 add_test(NAME save_config_tests COMMAND save_config_tests)
 
+add_executable(launcher_input_cache_tests tests/runtime/launcher_input_cache_test.cpp)
+target_include_directories(launcher_input_cache_tests PRIVATE src/runtime)
+add_test(NAME launcher_input_cache_tests COMMAND launcher_input_cache_tests
+    "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+
 add_executable(presentation_layout_tests tests/presentation_layout/test_main.cpp)
 target_include_directories(presentation_layout_tests PRIVATE src/runtime)
 add_test(NAME presentation_layout_tests COMMAND presentation_layout_tests)
+
+add_executable(simulation_archive_tests tests/simulation_archive/test_main.cpp)
+target_include_directories(simulation_archive_tests PRIVATE src/gba)
+add_test(NAME simulation_archive_tests COMMAND simulation_archive_tests)
+
+add_executable(host_capture_tests tests/host_capture_test.cpp
+    src/runtime/host_capture.cpp)
+target_include_directories(host_capture_tests PRIVATE src/runtime)
+add_test(NAME host_capture_unbounded_audio COMMAND host_capture_tests
+    "${CMAKE_CURRENT_BINARY_DIR}/host_capture_unbounded.wav")
+add_test(NAME host_capture_bounded_audio COMMAND host_capture_tests
+    "${CMAKE_CURRENT_BINARY_DIR}/host_capture_bounded.wav" 1)
+add_test(NAME host_capture_invalid_audio COMMAND host_capture_tests
+    "${CMAKE_CURRENT_BINARY_DIR}/absent-capture-output/host_capture.wav" invalid)
+
+# Touch input: gesture recognizer, hub rings/scripts, key synthesis, JSON.
+add_gbarecomp_runtime_stack_test(touch_input_tests tests/touch_input/test_main.cpp)
+add_gbarecomp_runtime_stack_test(multiplayer_session_tests tests/link/session_test.cpp)
+add_gbarecomp_runtime_stack_test(multiplayer_device_interval_tests tests/link/device_interval_test.cpp)
+add_gbarecomp_runtime_stack_test(wireless_tests tests/link/wireless_test.cpp)
+add_subdirectory(tests/link)
+add_subdirectory(tests/timing)
+include(cmake/GbaNetplay.cmake)
+
+option(GBARECOMP_BUILD_PERFORMANCE_TOOLS "Build explicit host-cost qualification tools" OFF)
+if(GBARECOMP_BUILD_PERFORMANCE_TOOLS)
+    add_executable(gba_session_benchmark tools/performance/session_benchmark.cpp
+        tools/bios_smoke/dispatch_stub.cpp)
+    target_link_gbarecomp_runtime_stack(gba_session_benchmark)
+    if(GBARECOMP_NETPLAY)
+        target_compile_definitions(gba_session_benchmark PRIVATE GBARECOMP_CHECKPOINT_BENCHMARK=1)
+        target_link_libraries(gba_session_benchmark PRIVATE gbarecomp_netplay)
+    endif()
+    add_executable(gba_audio_capture_qualification tools/performance/audio_capture_qualification.cpp)
+    target_include_directories(gba_audio_capture_qualification PRIVATE src/debug)
+    target_link_libraries(gba_audio_capture_qualification PRIVATE gbarecomp_gba)
+    add_test(NAME audio_capture_qualification COMMAND gba_audio_capture_qualification)
+endif()
 
 # P6 differential-gate primitives (offline; full-RAM snapshot/restore/diff).
 add_executable(heal_gate_tests
@@ -851,7 +1582,7 @@ add_executable(gen_codegen_tests
 target_include_directories(gen_codegen_tests PRIVATE
     tests/codegen
     src/armv4t)
-target_link_libraries(gen_codegen_tests PRIVATE gbarecomp_armv4t)
+target_link_libraries(gen_codegen_tests PRIVATE gbarecomp_recompile_core)
 
 # NOTE: must not collide with the codegen_tests TARGET name. On Windows the
 # executable gains a .exe suffix so a same-named directory is harmless, but on
@@ -877,12 +1608,16 @@ add_custom_command(
 add_executable(codegen_tests
     tests/codegen/test_main.cpp
     tests/codegen/test_cases.cpp
+    tests/codegen/overlay_runtime_compile_smoke.cpp
     tests/codegen/stubs.cpp
+    src/gba/gba_waitstates.cpp
     ${CODEGEN_TESTS_GENFILE}
 )
 target_include_directories(codegen_tests PRIVATE
     tests/codegen
-    src/armv4t)
+    src/runtime
+    src/armv4t
+    src/gba)
 target_link_libraries(codegen_tests PRIVATE gbarecomp_armv4t)
 add_test(NAME codegen_tests COMMAND codegen_tests)
 
@@ -943,3 +1678,76 @@ configure_file(
     ${CMAKE_CURRENT_BINARY_DIR}/runtime.cmake
     @ONLY
 )
+
+if(GBARECOMP_SDL2_OK AND EXISTS "${GBARECOMP_RUNTIME_UI_ROOT}/src/recomp_runtime_ui.h")
+    add_executable(gba_touch_controls_contract_tests
+        tests/host_input/touch_controls_contract.cpp
+        tools/bios_smoke/dispatch_stub.cpp)
+    target_link_gbarecomp_runtime_stack(gba_touch_controls_contract_tests)
+    recomp_target_launcher_ui(gba_touch_controls_contract_tests CONSOLE gba)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_definitions(gba_touch_controls_contract_tests PRIVATE GBARECOMP_TOUCH_CAPTURE=1)
+        target_link_options(gba_touch_controls_contract_tests PRIVATE "-Wl,--wrap=SDL_RenderPresent")
+    endif()
+    add_test(NAME gba_touch_controls_contract COMMAND gba_touch_controls_contract_tests
+        "${CMAKE_CURRENT_BINARY_DIR}/touch-controls-contract-fixture")
+    set_tests_properties(gba_touch_controls_contract PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(GBARECOMP_SDL2_OK AND EXISTS "${GBARECOMP_RUNTIME_UI_ROOT}/src/consoles/gba/gba_pad_binds.h")
+    add_executable(gba_controller_menu_contract_tests tests/host_input/controller_menu_contract.cpp
+        tools/bios_smoke/dispatch_stub.cpp)
+    target_link_gbarecomp_runtime_stack(gba_controller_menu_contract_tests)
+    recomp_target_launcher_ui(gba_controller_menu_contract_tests CONSOLE gba)
+    add_test(NAME gba_controller_menu_contract COMMAND gba_controller_menu_contract_tests
+        "${CMAKE_CURRENT_BINARY_DIR}/controller-contract-fixture")
+    set_tests_properties(gba_controller_menu_contract PROPERTIES SKIP_RETURN_CODE 77)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+        if(GBARECOMP_ENABLE_MODS)
+            add_executable(mod_native_save_path_tests tests/mod_runtime/native_save_path_test.cpp
+                tools/bios_smoke/dispatch_stub.cpp)
+            target_link_gbarecomp_runtime_stack(mod_native_save_path_tests)
+            recomp_target_launcher_ui(mod_native_save_path_tests CONSOLE gba)
+            add_test(NAME mod_native_save_path COMMAND mod_native_save_path_tests
+                "${CMAKE_CURRENT_BINARY_DIR}/native-save-path-fixture")
+        endif()
+        add_executable(gba_display_contract_tests tests/host_input/display_contract.cpp
+            tools/bios_smoke/dispatch_stub.cpp)
+        target_link_gbarecomp_runtime_stack(gba_display_contract_tests)
+        recomp_target_launcher_ui(gba_display_contract_tests CONSOLE gba)
+        target_link_options(gba_display_contract_tests PRIVATE "-Wl,--wrap=SDL_RenderPresent")
+        add_test(NAME gba_display_contract COMMAND gba_display_contract_tests
+            "${CMAKE_CURRENT_BINARY_DIR}/display-contract-fixture")
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/hq2x.cmake")
+
+# Console adapters retain serialization, device ownership, policies and guest
+# scheduling; these providers own the repeated host mechanisms.
+target_link_libraries(gbarecomp_runtime PUBLIC recomp_mod_core recomp_persistence_core
+    gbarecomp_shared_audio_headers recomp_input_core retro_presentation recomp_diagnostics_core)
+target_link_libraries(gbarecomp_debug PUBLIC recomp_diagnostics_core recomp_persistence_core)
+target_link_libraries(diagnostic_replay_tests PRIVATE recomp_diagnostics_core)
+foreach(mod_test IN ITEMS codebreaker_memory_tests cartridge_mod_state_tests mod_rom_data_tests mod_runtime_tests mod_resource_ui_tests mod_diagnostics_ui_tests)
+    if(TARGET ${mod_test})
+        target_link_libraries(${mod_test} PRIVATE recomp_mod_core)
+    endif()
+endforeach()
+foreach(platform_test IN ITEMS boot_asset_tests rom_input_tests mod_runtime_tests
+        mod_resource_ui_tests mod_diagnostics_ui_tests pacer_tests)
+    if(TARGET ${platform_test})
+        target_link_libraries(${platform_test} PRIVATE retro_presentation)
+    endif()
+endforeach()
+foreach(audio_test IN ITEMS audio_drc_tests audio_drc_window_corpus web_audio_dsp_tests)
+    if(TARGET ${audio_test})
+        target_link_libraries(${audio_test} PRIVATE gbarecomp_shared_audio_headers)
+    endif()
+endforeach()
+
+if(GBARECOMP_SDL2_OK AND NOT EMSCRIPTEN)
+    target_sources(gbarecomp_runtime PRIVATE "${RECOMP_SHARED_CORE_ROOT}/recomp-presentation-core/src/sdl2.c")
+endif()
+target_link_libraries(presentation_layout_tests PRIVATE retro_presentation)
+target_link_libraries(ppu_smoke_tests PRIVATE retro_presentation)

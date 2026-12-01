@@ -1,48 +1,40 @@
 # gbarecomp Enhancements — Breaking Faithfulness On Purpose
 
-This project is LLE-first and proven against the oracle (see `PRINCIPLES.md`,
-`CLAUDE.md`). An **enhancement** is the one place we deviate from the faithful
-core on purpose — and only ever as an **opt-in, default-off layer** that reduces
-byte-for-byte to the faithful build when disabled. The shared cross-project rules
-live in `../../recomp-template/ENHANCEMENTS.md` (Rule 1: default is
-system-authentic; Rule 2: runner capability vs game policy; etc.). This file is
-the gbarecomp-specific catalog.
+Elective changes to game presentation are optional and disabled by default.
+Shared mechanisms belong in the engine; scene policy belongs in each game.
+See [the shared enhancement policy](../../recomp-template/ENHANCEMENTS.md).
 
-The invariant that governs all of them: **LLE is the foundation that keeps HLE
-(and every other enhancement) from rotting.** Because a proven-faithful path
-always sits underneath and a default-off switch restores it exactly, the
-enhancement can be aggressive without eroding correctness.
+HLE implementation selection follows [HLE.md](HLE.md). A qualified native
+implementation may be the preferred build, with a separately maintained LLE
+build. It need not run over a live LLE shadow or expose a runtime switch.
+Correctness fixes work by default; HLE is not synonymous with an elective mod.
 
 ---
 
-## 1. HLE BIOS backend — SHIPPED (2026-07-02)
+## 1. HLE BIOS backend — default
 
-Opt-in High-Level Emulation of the GBA BIOS, as an *either/or* alternative to the
-recompiled real BIOS (LLE). LLE stays the **default and the correctness oracle**;
-HLE is a switch-in on top.
+BIOS services are the build selection `GBARECOMP_BIOS_IMPLEMENTATION` (see
+[HLE.md](HLE.md)). HLE is the default on every path, including link and netplay
+sessions; LLE (the recompiled real BIOS for every service) is the named build
+selection and announces itself at startup.
 
-- **Selection:** `[bios].hle = true` in a game's `game.toml` (default `false`);
-  `--bios-hle` / `--no-bios-hle`; `GBARECOMP_BIOS_HLE`. Boot-skip sub-toggle:
-  `[bios].hle_keep_intro` / `--bios-hle-keep-intro` / `GBARECOMP_BIOS_HLE_KEEP_INTRO`.
-- **What it does:** (a) services arithmetic/memory SWIs in-runtime
-  (Div/Sqrt/ArcTan/CpuSet/CpuFastSet/affine/decompressors/BitUnPack/etc.); (b)
-  skips the BIOS boot intro by synthesizing the post-boot handoff state and
-  jumping to the cart entry.
-- **Falls back to LLE** for the machine-state SWIs
-  (Halt/Stop/IntrWait/VBlankIntrWait/SoftReset/RegisterRamReset/sound-driver/
-  MultiBoot) and for anything it doesn't implement — so HLE is never load-bearing
-  beyond what it covers, and never breaks a game.
-- **Code:** `src/runtime/bios_hle.{h,cpp}` (SWIs ported from mGBA `src/gba/bios.c`,
-  MPL-2.0, credited in `THIRD_PARTY_ATTRIBUTION.md`); the seam is one null-by-default
-  hook `g_bios_hle_hook` at the top of `runtime_swi()`. Startup banners
-  `bios_backend=` / `bios_boot=`.
-- **Verified:** Minish Cap + Pokémon Emerald boot to gameplay with the intro
-  skipped; Emerald flash save round-trips under HLE.
-- **Known limits (LLE stays the oracle):** cycle cost is approximate (only
-  Div/Sqrt/ArcTan/LZ77 have closed-form stalls ported); the affine SWIs and
-  MidiKey2Freq use host float, so they can differ from the real BIOS in the low
-  bits. Candidate for co-sim tuning: derive/refine the approximations by diffing
-  HLE against LLE in the first-divergence oracle.
+- **What HLE does:** services the SWI catalog in-runtime
+  (Div/DivArm/Sqrt/ArcTan/ArcTan2/CpuSet/CpuFastSet/affine/decompressors/
+  BitUnPack/etc.) and the firmware IRQ entry/return and
+  Halt/IntrWait/VBlankIntrWait services. SWIs outside the catalog (SoftReset,
+  RegisterRamReset, Stop, the sound-driver SWIs, MultiBoot) run the recompiled
+  BIOS; the path audit counts native and BIOS-executed SWIs separately.
+- **Boot intro:** independent of the service selection. `[bios].skip_intro`
+  chooses it; when unset, the legacy `[bios].hle` / `--bios-hle` /
+  `GBARECOMP_BIOS_HLE` inputs keep their old intro meaning only (hle=true skips
+  it unless `hle_keep_intro`) and print that they no longer select services.
+- **Code:** `src/runtime/bios_hle.{h,cpp}` and `bios_interrupt_hle.cpp` (SWIs
+  ported from mGBA `src/gba/bios.c`, MPL-2.0, credited in
+  `THIRD_PARTY_ATTRIBUTION.md`). Startup banners `bios_backend=` / `bios_boot=`;
+  exit report `[GBA-PATH-AUDIT] bios=... swi_bios_lle=... swi_native_hle=...`.
+- **Known limits:** cycle cost is approximate (only Div/Sqrt/ArcTan/LZ77 have
+  closed-form stalls ported); the affine SWIs and MidiKey2Freq use host float,
+  deterministic for one build profile.
 
 ### The BIOS dump is still required, even with HLE on
 
@@ -92,8 +84,9 @@ some accuracy cost or the weight of a bundled replacement BIOS. **Decision
 (2026-07-02): not worth building now.** Revisit only if shipping to users without
 a BIOS dump becomes a real requirement.
 
-Per Rule 1 it would land as a further opt-in tier (e.g. `[bios].hle_no_dump`),
-never disturbing the LLE default or the accurate HLE-on-LLE path.
+If revisited, use an explicit build configuration with a documented caller and
+readback contract. Keep the real-BIOS LLE build maintained; a live switch or
+continuous original execution is not required.
 
 ---
 
@@ -105,7 +98,8 @@ original code path. A game opts in by setting `RunOptions::max_view_width` above
 240, and the user selects a total logical width with `[video].view_width`,
 `--view-width`, or `GBARECOMP_VIEW_WIDTH`. Unsupported games clamp to 240, so a
 stale preference cannot change them. The older `widescreen=N` spelling remains
-a compatibility alias for `240 + 2*N`.
+a compatibility alias for `240 + 2*N`. Engine capacity is `GbaPpu::kMaxRenderWidth`,
+896 pixels (50:9 is 889); a game's `max_view_width` above that clamps to it.
 
 The shared surface is only the mechanical capability. Each opted-in game still
 owns scene policy and any camera, tile-streaming, spawn, or culling changes
@@ -121,3 +115,12 @@ literal reads after ROM identity verification, and `g_ws_obj_x_provider` can
 interpret an opted-in game's extended OBJ coordinates in the wide PPU path.
 Neither is consulted by native 240x160 OBJ rendering; games must prove their
 coordinate invariant and leave both hooks unset unless expanded view is active.
+
+## 4. Higher internal resolution
+
+An optional 2x/3x/4x/8x/16x affine presentation surface samples approved backgrounds
+more densely while preserving native sprite/HUD artwork and canonical state.
+Mario Kart: Super Circuit authorizes race BG2 and provides a disabled-by-default
+mod. It supports adaptive view and a separate netplay presentation mirror.
+See [INTERNAL_RESOLUTION.md](docs/INTERNAL_RESOLUTION.md) for ownership,
+subline approximation, diagnostics and validation.

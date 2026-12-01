@@ -9,8 +9,31 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include "../armv4t/native_program.h"
 
 namespace gbarecomp {
+struct GbaNetplayLaunch;
+struct ViewGeometry;
+
+enum class ModRomDataResult { Unchanged, Prepared, Failed, PreparedNativeProgram };
+
+// Code-changing mods must name a separately generated immutable program for
+// the exact prepared image. This is not a data-only alias or patch importer.
+struct ModNativeProgramProfile {
+    const char* rom_sha1;
+    const RuntimeNativeProgram* program;
+    // Safe filename component; applied only to the default battery path.
+    // An explicit --save/TOML path remains an intentional player choice.
+    const char* save_namespace;
+    // Owning staged Mods feature, used only to route preboot native-save UI.
+    const char* package_id = nullptr;
+    const char* feature_id = nullptr;
+};
+
+struct TouchFrameInfo;   // touch_input.h
+class HostOverlay;       // host_overlay.h
 
 // Read-only state published to an opted-in game's extended-view policy once
 // per emulated frame. The shared runtime owns the wider surface; the game owns
@@ -21,8 +44,13 @@ struct ExtendedViewFrameInfo {
     std::uint32_t view_width = 240;
     std::uint32_t extra_left = 0;
     std::uint32_t extra_right = 0;
+    std::uint32_t view_height = 160;
+    std::uint32_t extra_top = 0;
+    std::uint32_t extra_bottom = 0;
     const std::uint8_t* io = nullptr;
     std::size_t io_size = 0;
+    // Changes on restoration, not on multiplayer instance switches.
+    std::uint64_t state_epoch = 0;
 };
 
 // Per-game built-in defaults baked into a game runner at compile time.
@@ -35,6 +63,8 @@ struct ExtendedViewFrameInfo {
 // constants from GbaBios, empty ROM hash that forces the user to
 // provide --config or --rom-sha1).
 struct RunOptions {
+    // Optional adapter installed by games that link gbarecomp_netplay.
+    std::shared_ptr<GbaNetplayLaunch> netplay;
     const char*   builtin_game_name = nullptr;
     const char*   builtin_rom_sha1  = nullptr;
     std::uint32_t builtin_rom_crc32 = 0;
@@ -43,9 +73,31 @@ struct RunOptions {
     // Packages target this stable ID plus builtin_rom_sha1 and may activate
     // only trusted callbacks statically registered by the game executable.
     const char* mod_game_id = nullptr;
-    // Make an adaptive-view feature authoritative over legacy TOML, CLI, and
-    // environment inputs. Games with unrelated catalogs leave this false.
+    // Optional trusted, offline data-only preparation. Called once after the
+    // original cartridge and selected mod assets have been verified, before
+    // any guest execution. The buffer is the process-local ROM image; its
+    // original target identity is retained separately. Prepared requires all
+    // generated code,
+    // literals and copied routines to remain unchanged. PreparedNativeProgram
+    // instead requires an exact compiled profile from mod_native_programs.
+    // A prepared image receives its own snapshot/replay/cache identity. The
+    // original cartridge file is never written. Online boot bypasses mods.
+    ModRomDataResult (*prepare_mod_rom_data)(std::uint8_t* data,
+                                            std::size_t size,
+                                            const char** error) = nullptr;
+    const ModNativeProgramProfile* mod_native_programs = nullptr;
+    std::size_t mod_native_program_count = 0;
+    // Make a view feature authoritative over legacy TOML, CLI, and environment
+    // inputs, including its fixed/initial width request. Games with unrelated
+    // catalogs leave this false.
     bool mod_owns_adaptive_view = false;
+    // Game-authored framing, applied before allocating/presenting the surface.
+    // Drawable dimensions are zero for a fixed/headless view. Null preserves
+    // the existing geometry of every other title; this is not a user setting.
+    void (*view_geometry)(ViewGeometry*, int drawable_width, int drawable_height) = nullptr;
+    // Read-only title authorization for finer affine presentation. Null keeps
+    // internal resolution at 1x and rejects unsupported enhancement requests.
+    bool (*high_resolution_affine_provider)(int bg, int screen_y) = nullptr;
 
     // Extended horizontal view is a game-owned enhancement capability, not a
     // generic emulator toggle. Values above the native 240 are the opt-in;
@@ -59,7 +111,41 @@ struct RunOptions {
     // --resize-view; an accompanying --view-width may seed the initial
     // windowed aspect, while adaptive fullscreen follows the host display.
     std::uint16_t max_resize_view_width = 240;
+    // Vertical margins require game-authored scenery/OBJ providers. This
+    // independent opt-in leaves every existing game's height at 160.
+    std::uint16_t max_resize_view_height = 160;
     bool resize_driven_view = false;
+
+    // How a resize-driven view picks its logical size from the drawable.
+    //   Aspect  — keep 160 lines, widen with the window aspect (desktop; the
+    //             established behaviour).
+    //   Density — keep a physical logical-pixel size (touch devices), growing
+    //             BOTH axes on large screens (see density_driven_view_geometry).
+    // --view-density / GBARECOMP_VIEW_DENSITY force Density for development.
+    enum class ViewSizing : std::uint8_t { Aspect = 0, Density = 1 };
+    ViewSizing resize_view_sizing = ViewSizing::Aspect;
+    float density_mm_per_logical_px = 0.30f;
+
+    // Per-present presentation request from the game's scene policy. Scenes
+    // without authored margins (battles, full-screen menus) can ask for the
+    // exact native 240x160 view so it is drawn as large as possible, and, in
+    // portrait, anchored to the top of the screen so host-drawn controls get
+    // the space below. Null keeps the resize-driven geometry for every scene.
+    struct PresentationRequest {
+        bool native_view = false;
+        bool anchor_top = false;
+        bool black_bars = false;
+    };
+    void (*presentation_request)(PresentationRequest* request) = nullptr;
+
+    // Resume the suspend state written when the OS backgrounded the app, if
+    // the process was killed before returning to the foreground (mobile).
+    bool resume_suspend_state_on_launch = false;
+
+    // Device orientation policy on platforms that rotate (Android). Landscape
+    // is the historical default; Any follows the sensor with live re-layout.
+    enum class Orientation : std::uint8_t { Landscape = 0, Portrait = 1, Any = 2 };
+    Orientation orientation = Orientation::Landscape;
 
     // Host-window presentation policy, independent of extended guest view.
     // When true the player may freely reshape a window while SDL keeps the
@@ -75,11 +161,26 @@ struct RunOptions {
     // its resource bounds; the implementation remains engine-owned and
     // reusable. Slot hotkeys continue to cover 1-9, while menus can reach 10.
     bool expose_assist_tools = false;
+    // Optional archive import, requiring a build with GBARECOMP_ROM_ARCHIVES.
+    // Decoding never extracts files or replaces the player's selected path.
+    bool enable_rom_archives = false;
     bool assist_tools_enabled_by_default = true;
+    // Always-on diagnostic replay capture for interactive windowed sessions
+    // (docs/DIAGNOSTIC_REPLAY.md). Players opt out with GBARECOMP_DIAGNOSTICS=0
+    // or config.ini [Diagnostics] replay_capture=0; a title may default it off.
+    bool diagnostic_replay_default = true;
     std::uint8_t assist_fast_forward_multiplier_default = 4;
     std::uint8_t save_state_slot_count = 9;
     std::uint8_t rewind_history_seconds = 0;
     std::uint8_t rewind_capture_interval_frames = 15;
+
+    // Desktop autosave crash guard: when > 0 (and
+    // resume_suspend_state_on_launch is set) interactive windowed play
+    // snapshots the machine to the suspend-state file every N seconds and on
+    // every battery-save flush, leaving the crash marker; a launch after an
+    // unclean exit resumes it. 0 disables it. Headless, --tcp, --load-state
+    // and replay sessions never touch the suspend files.
+    std::uint8_t autosave_interval_seconds = 0;
 
     // Optional game-owned content initializer. Called exactly once, after the
     // first non-native view has been authorized and applied. For a fixed view
@@ -95,6 +196,46 @@ struct RunOptions {
     // above to select shared margin providers/pillarboxing. Null leaves the
     // established renderer behavior unchanged.
     void (*extended_view_frame)(const ExtendedViewFrameInfo* frame) = nullptr;
+
+    // ---- game-owned touch input policy (touch_input.h) ----------------------
+    // Called once per emulated frame at VBlank start — before the VBlank IRQ
+    // is raised, so the guest's input read for that frame observes the
+    // result — with the frame's touch events, recognized gestures and live
+    // pointers. Returns an ACTIVE-LOW KEYINPUT mask that is ANDed with the
+    // host keys (0x03FF = synthesize nothing). Runs on the guest thread, so
+    // it may read guest memory, but it must only STEER through the returned
+    // keys: guest state is never written by the policy. Null leaves the
+    // established input path byte-identical. Suspended during input replay
+    // (the recorded trace already contains the composed keys).
+    std::uint16_t (*input_frame)(const TouchFrameInfo* frame) = nullptr;
+
+    // Gestures the game's policy owns (TouchClaim bits). An unclaimed
+    // long-press still opens the runtime settings menu; a three-finger tap
+    // always does.
+    std::uint32_t touch_gesture_claims = 0;
+
+    // Virtual gamepad overlay default when config.ini has no saved choice:
+    // -1 = platform default (on for Android, off on desktop), 0 = off, 1 = on.
+    // The player toggles it with the corner button; the choice persists.
+    int touch_pad_default = -1;
+
+    // Optional host-drawn presentation layer (host_overlay.h). Called on every
+    // present after the game image, before the settings menu; guest thread.
+    void (*host_overlay)(HostOverlay* overlay) = nullptr;
+
+    // Optional game-owned debug TCP commands (JSON line in, JSON line out).
+    // Return non-zero when the request was handled and `reply` was written
+    // through `write` (may be called repeatedly to stream a large reply).
+    int (*tcp_command)(const char* request,
+                       void (*write)(void* ctx, const char* data, std::size_t len),
+                       void* write_ctx) = nullptr;
+
+    // Optional game-owned rings for session diagnostics: write one JSON value
+    // through `write`. The runtime persists it, with the engine touch rings,
+    // to diagnostics/session-*.json whenever the app is backgrounded or exits,
+    // so an untethered (no adb/TCP) session can be analysed afterwards.
+    void (*diagnostics_snapshot)(void (*write)(void* ctx, const char* data, std::size_t len),
+                                 void* write_ctx) = nullptr;
 
     // This cartridge carries a solar sensor. Unlike the RTC there is no ROM
     // signature to detect one from, so it has to be declared. Games that leave
@@ -160,6 +301,10 @@ struct RunOptions {
     // player-facing value remains centered on 1.00x.
     float gyro_sensitivity_calibration = 1.0f;
 
+    // Player config, keybinds and diagnostics. Null keeps the executable
+    // directory, the historical behaviour.
+    const char* config_dir = nullptr;
+
     // ---- pre-boot launcher identity (launcher_seam.h, RECOMP_LAUNCHER builds) --
     // Consumed by the recomp-ui launcher seam a game's main() runs BEFORE
     // run_game(); the runtime itself never reads these. All optional.
@@ -168,7 +313,10 @@ struct RunOptions {
     // seam reads its [rom].path / [bios].path to PREFILL the launcher when no
     // rom.cfg / bios.cfg sidecar exists yet, so a first run isn't blank.
     const char* launcher_game_config = nullptr;
-    // Optional launcher state/cache filenames, relative to the executable dir.
+    // Actual title package/build metadata, shown by opted-in recomp-ui pins.
+    const char* launcher_game_version = nullptr;
+    // Optional launcher state/cache filenames, relative to config_dir (or the
+    // executable directory when config_dir is null). Absolute filenames win.
     // Multi-variant repos can use these to keep side-by-side launchers from
     // sharing one config.ini / rom.cfg in the same build output directory.
     const char* launcher_config_filename = nullptr;
@@ -178,6 +326,10 @@ struct RunOptions {
     const char* launcher_save_path = nullptr;   // explicit save file (game.toml
                                                 // [save].path); null => <rom>.sav
                                                 // derived from the seeded ROM
+    std::size_t launcher_native_save_bytes = 0; // optional raw native import size
+    // The host supplies its own guarded native-save exchange (e.g. Android
+    // documents). Omit the legacy launcher SRAM Import/Clear descriptor.
+    bool launcher_native_save_managed_externally = false;
     // Opt into recomp-ui's verified IPS/IPS32/BPS source-ROM patch surface.
     // Patched images are generated under the executable's mods/rom-patches
     // cache; the original ROM and patch file are never modified.
@@ -216,8 +368,9 @@ struct RunOptions {
     std::uint16_t widescreen_view_width = 0;
     // Game-supplied aspect vocabulary for the launcher's aspect cycle
     // (EXPERIMENTAL-tagged). labels/view_widths are parallel arrays of
-    // num_aspects entries; index 0 must be the native 240 view. The
-    // committed index maps to --view-width <view_widths[index]>.
+    // num_aspects entries. A width of 0 retains the game's mod/default view;
+    // otherwise the committed index maps to an explicit fixed --view-width.
+    // Native entries use 240; Adaptive remains a separate offered mode.
     // e.g. Mega Man Zero: {"3:2 (Native)","9:5 (288 px)","12:5 (384 px)",
     // "6:2 (480 px)"} / {240, 288, 384, 480}.
     const char* const*   launcher_aspect_labels = nullptr;
@@ -229,6 +382,14 @@ struct RunOptions {
     const char* launcher_boxart = nullptr;
 };
 
+// Read only the same config/region overlays and CLI save override as boot.
+// Empty result means the cartridge/profile-derived default; no game or UI runs.
+bool resolve_native_save_override(int argc, char** argv, const RunOptions& options,
+                                  std::string* path, std::string* error);
+
 int run_game(int argc, char** argv, const RunOptions& opts = {});
+
+// The launcher uses this to decide whether an empty BIOS selection can Play.
+bool has_recompiled_bios();
 
 }  // namespace gbarecomp

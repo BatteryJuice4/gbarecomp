@@ -1,6 +1,8 @@
+#include <retro_presentation/pacing.h>
 #include "host_platform.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <thread>
 
 #if defined(_WIN32)
@@ -50,17 +52,28 @@ void FramePacer::reset() {
     next_ = clock::now() + period_;
 }
 
-void FramePacer::wait_for_next_frame() {
+void FramePacer::wait_for_next_frame(uint64_t frames) {
     if (uncapped_) {
         next_ = clock::now();  // keep the deadline current for re-cap
         return;
     }
-    clock::time_point now = clock::now();
-    // If we've fallen more than one whole frame behind, resync instead
-    // of trying to replay the lost time (avoids a catch-up death spiral
-    // after a hitch or a breakpoint pause).
-    if (now > next_ + period_) {
-        next_ = now + period_;
+    // Throttle banked frames: a present covering k>1 guest frames (after
+    // stale-frame skips) advances the deadline by the banked count before
+    // waiting, so this one wait paces all of them. Clamped defensively;
+    // a genuine multi-second stall still resyncs below. frames==1 skips
+    // the adjustment entirely (bit-identical to the old path).
+    if (frames > 1) {
+        uint64_t extra = frames - 1u;
+        if (extra > 15u) extra = 15u;
+        next_ += period_ * static_cast<std::chrono::nanoseconds::rep>(extra);
+    }
+    const auto ticks = [](clock::time_point t) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    };
+    const clock::time_point now = clock::now();
+    uint64_t deadline = ticks(next_);
+    if (!retro_fixed_deadline_begin(ticks(now), &deadline, period_.count(), 0)) {
+        next_ = clock::time_point(std::chrono::nanoseconds(deadline));
         return;
     }
     // A high-resolution waitable timer is already precise enough on modern
@@ -102,14 +115,24 @@ void FramePacer::wait_for_next_frame() {
     // scheduler or present stall above 1.5 ms establishes a fresh full-frame
     // period instead of producing a visibly short recovery frame.
     const clock::time_point woke = clock::now();
-    constexpr auto kLateTolerance = std::chrono::microseconds(1500);
-    next_ = woke > next_ + kLateTolerance ? woke + period_
-                                          : next_ + period_;
+    next_ = clock::time_point(std::chrono::nanoseconds(
+        retro_fixed_deadline_finish(ticks(next_), ticks(woke), period_.count(), 1500000)));
 }
 
 std::vector<unsigned char> read_file(const std::string& path, std::string* error) {
     std::vector<unsigned char> out;
+#if defined(_WIN32)
+    // Catalog/launcher paths are UTF-8 even without an active-code-page
+    // manifest (for example on older Windows Server installations).
+    std::FILE* f = nullptr;
+    try { f = _wfopen(std::filesystem::u8path(path).c_str(), L"rb"); }
+    catch (const std::exception&) {
+        if (error) *error = "invalid UTF-8 file path: " + path;
+        return out;
+    }
+#else
     std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) {
         if (error) *error = "open failed: " + path;
         return out;

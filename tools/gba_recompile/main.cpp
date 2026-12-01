@@ -67,6 +67,7 @@
 #include "thumb_decode.h"  // armv4t::ThumbDecoder
 #include "arm_ir.h"        // armv4t::Instr, ir_op_name
 #include "emit_function.h"
+#include "ram_templates.h"
 #include "arm_codegen.h"
 #include "arm_decode.h"
 #include "thumb_decode.h"
@@ -99,6 +100,10 @@ struct Cli {
     bool ok = true;
     bool bios_mode = false;     // set when --bios is parsed
     bool emit_symbol_map = true; // --no-symbol-map opts out (debug aid)
+    bool native_regions = false; // --native-regions: experimental static regions
+    // Cartridge code uses block CPU timing unless --exact-cpu-timing (or the
+    // GBARECOMP_CPU_TIMING_IMPLEMENTATION=LLE build) selects per-instruction emission.
+    bool block_cpu_timing = gbarecomp::kDefaultBlockCpuTiming;
 };
 
 void print_usage() {
@@ -108,6 +113,7 @@ void print_usage() {
         "              [--out DIR] [--rom-base HEX]\n"
         "              [--max-functions N] [--codegen-shards N]\n"
         "              [--output-prefix IDENTIFIER_PREFIX]\n"
+        "              [--native-regions] [--exact-cpu-timing]\n"
         "\n"
         "  Cart-recompile mode. Discovers functions reachable from\n"
         "  --entry + --symbols seeds and writes two or more deterministic\n"
@@ -176,6 +182,8 @@ Cli parse_cli(int argc, char** argv) {
             c.output_prefix = next() ? argv[i] : "";
         else if (a == "--rom-base")     parse_hex(next(), c.rom_base);
         else if (a == "--no-symbol-map") c.emit_symbol_map = false;
+        else if (a == "--native-regions") c.native_regions = true;
+        else if (a == "--exact-cpu-timing") c.block_cpu_timing = false;
         else if (a == "--symbol-map")    c.emit_symbol_map = true;
         else if (a == "--codegen-shards") {
             const char* v = next();
@@ -525,6 +533,7 @@ void commit_generated_file(const std::string& temp,
 
 void write_header(const std::string& dir,
                    const std::vector<Function>& funcs,
+                   const std::vector<gbarecomp::RamCodeTemplate>& ram_templates,
                    const OutputNames& names) {
     std::string path = dir + "/" + names.header;
     std::string temp = path + ".tmp";
@@ -547,6 +556,11 @@ void write_header(const std::string& dir,
                      fn.name.c_str(), fn.addr,
                      fn.mode == CpuMode::Thumb ? "thumb" : "arm");
     }
+    for (const auto& t : ram_templates) {
+        std::fprintf(f, "void %s(void);\n", t.function.name.c_str());
+        if (!t.cart_function.name.empty())
+            std::fprintf(f,"void %s(void);\n",t.cart_function.name.c_str());
+    }
     std::fprintf(f, "}  /* extern \"C\" */\n");
     std::fclose(f);
     commit_generated_file(temp, path);
@@ -554,7 +568,8 @@ void write_header(const std::string& dir,
 
 void write_dispatch_table(const std::string& dir,
                            const std::vector<Function>& funcs,
-    const OutputNames& names) {
+                           const std::vector<gbarecomp::RamCodeTemplate>& ram_templates,
+    const OutputNames& names, uint32_t image_base, std::size_t image_size) {
     std::string path = dir + "/" + names.dispatch;
     std::string temp = path + ".tmp";
     std::FILE* f = std::fopen(temp.c_str(), "wb");
@@ -566,9 +581,8 @@ void write_dispatch_table(const std::string& dir,
         "// runtime calls runtime_dispatch(addr) which binary-searches\n"
         "// this table by address and current CPSR.T mode.\n\n"
         "#include <cstdint>\n"
+        "#include \"native_program.h\"\n"
         "#include \"%s\"\n\n"
-        "struct DispatchEntry { uint32_t addr; uint8_t thumb; "
-        "uint8_t resume; void (*fn)(void); };\n"
         "extern \"C\" const DispatchEntry %s[] = {\n",
         names.header.c_str(), names.table_symbol.c_str());
     const auto entries =
@@ -585,6 +599,132 @@ void write_dispatch_table(const std::string& dir,
         "};\n"
         "extern \"C\" const unsigned %s = %zu;\n",
         names.table_len_symbol.c_str(), entries.size());
+    const bool cartridge = names.table_symbol.find("kBiosDispatchTable") == std::string::npos;
+    if (cartridge) {
+        // Mirror every source span scanned by the emitter, including the
+        // predecessor used to recognize split epilogues. Separately owned
+        // switch blocks are dependencies too. Data loads read the live bus.
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        bool complete = true;
+        for (const auto& fn : funcs) {
+            auto blocks = fn.switch_blocks;
+            const auto source = fn.source_addr ? fn.source_addr : fn.addr;
+            const uint32_t step = fn.mode == CpuMode::Thumb ? 2u : 4u;
+            const auto start = source >= image_base && source - image_base >= step
+                && fn.addr >= step ? fn.addr - step : fn.addr;
+            blocks.push_back({start, fn.end_addr});
+            for (const auto& block : blocks) {
+                if (block.end <= block.start) continue;
+                const int64_t start = int64_t(source) + int64_t(block.start) - fn.addr - image_base;
+                const uint64_t size = uint64_t(block.end) - block.start;
+                if (start < 0 || uint64_t(start) > image_size || size > image_size - uint64_t(start)) {
+                    complete = false;
+                    continue;
+                }
+                ranges.emplace_back(uint32_t(start), uint32_t(uint64_t(start) + size));
+            }
+        }
+        // The RAM-template collector can discover additional copied routines
+        // absent from the cartridge dispatch roots. Their source bytes still
+        // determine native code and must participate in the same guard.
+        for (const auto& t : ram_templates) {
+            const auto source = t.function.source_addr;
+            if (source < image_base || uint64_t(source - image_base) > image_size ||
+                    t.bytes.size() > image_size - uint64_t(source - image_base)) {
+                complete = false;
+                continue;
+            }
+            ranges.emplace_back(source - image_base,
+                                uint32_t(source - image_base + t.bytes.size()));
+        }
+        std::sort(ranges.begin(), ranges.end());
+        std::vector<std::pair<uint32_t, uint32_t>> merged;
+        for (auto range : ranges) {
+            if (!merged.empty() && range.first <= merged.back().second)
+                merged.back().second = std::max(merged.back().second, range.second);
+            else merged.push_back(range);
+        }
+        std::fprintf(f, "namespace {\nconst RuntimeNativeImageRange image_ranges[] = {\n");
+        for (auto range : merged)
+            std::fprintf(f, "{%uu, %uu},\n", range.first, range.second - range.first);
+        if (merged.empty()) std::fprintf(f, "{0u, 0u},\n");
+        std::fprintf(f, "};\nconst RuntimeNativeImageDependencies image_dependencies = {image_ranges, %zuu, %s};\n",
+                     merged.size(), complete ? "true" : "false");
+        if (names.table_symbol == "kDispatchTable")
+            std::fprintf(f, "struct RegisterImageDependencies { RegisterImageDependencies() { runtime_register_native_image_dependencies(&image_dependencies); } } register_image_dependencies;\n");
+        std::fprintf(f, "} // namespace\n");
+    }
+    if (!ram_templates.empty()) {
+        std::fprintf(f, "\n#include \"runtime_arm.h\"\nnamespace {\n");
+        struct RamEntry { uint64_t key; uint32_t index, offset; };
+        std::vector<RamEntry> ram_entries;
+        for (std::size_t i = 0; i < ram_templates.size(); ++i) {
+            const auto& t = ram_templates[i];
+            std::fprintf(f, "const uint8_t ram_bytes_%zu[] = {", i);
+            for (uint8_t b : t.bytes) std::fprintf(f, "%uu,", unsigned(b));
+            std::fprintf(f, "};\n");
+            if (!t.masks.empty()) {
+                std::fprintf(f,"const uint8_t ram_masks_%zu[] = {",i);
+                for (uint8_t b : t.masks) std::fprintf(f,"%uu,",unsigned(b));
+                std::fprintf(f,"};\n");
+            }
+            const bool thumb = t.function.mode == CpuMode::Thumb;
+            const uint32_t step = thumb ? 2u : 4u;
+            for (uint32_t offset = 0; offset < t.bytes.size(); offset += step) {
+                uint32_t opcode = 0;
+                for (uint32_t b = 0; b < step; ++b)
+                    opcode |= uint32_t(t.bytes[offset+b] &
+                        (t.masks.empty() ? 0xFFu : t.masks[offset+b])) << (8u*b);
+                ram_entries.push_back({(uint64_t(opcode)<<1)|unsigned(thumb),
+                                       uint32_t(i), offset});
+            }
+        }
+        std::fprintf(f, "const RuntimeNativeRamTemplate ram_templates[] = {\n");
+        for (std::size_t i = 0; i < ram_templates.size(); ++i) {
+            const auto& t = ram_templates[i];
+            const auto masks=t.masks.empty() ? std::string("nullptr") : "ram_masks_"+std::to_string(i);
+            std::fprintf(f, "{ram_bytes_%zu, %zuu, %uu, %s, %s, %s},\n", i,
+                t.bytes.size(), t.function.mode == CpuMode::Thumb ? 1u : 0u,
+                t.function.name.c_str(),t.cart_function.name.empty()
+                    ? "nullptr" : t.cart_function.name.c_str(),masks.c_str());
+        }
+        std::fprintf(f, "};\nconst RuntimeNativeRamEntry ram_entries[] = {\n");
+        std::sort(ram_entries.begin(), ram_entries.end(), [&](const auto& a, const auto& b) {
+            if (a.key != b.key) return a.key < b.key;
+            const auto as = ram_templates[a.index].bytes.size();
+            const auto bs = ram_templates[b.index].bytes.size();
+            if (as != bs) return as > bs;
+            if (a.index != b.index) return a.index < b.index;
+            return a.offset < b.offset;
+        });
+        for (const auto& e : ram_entries)
+            std::fprintf(f, "{0x%llXull, %uu, %uu},\n",
+                         static_cast<unsigned long long>(e.key), e.index, e.offset);
+        if (names.table_symbol == "kDispatchTable") {
+            std::fprintf(f,
+                "};\nstruct RegisterNativeRam { RegisterNativeRam() {\n"
+                "runtime_register_native_ram_templates(ram_templates, %zuu, "
+                "ram_entries, %zuu);\n} } register_native_ram;\n} // namespace\n",
+                ram_templates.size(), ram_entries.size());
+        } else {
+            const auto prefix = names.table_symbol.substr(0,
+                names.table_symbol.size() - std::string("kDispatchTable").size());
+            std::fprintf(f,
+                "};\n} // namespace\n"
+                "extern \"C\" const RuntimeNativeProgram %skNativeProgram = {\n"
+                "%s, %s, ram_templates, %zuu, ram_entries, %zuu, &image_dependencies};\n",
+                prefix.c_str(), names.table_symbol.c_str(),
+                names.table_len_symbol.c_str(), ram_templates.size(), ram_entries.size());
+        }
+    }
+    if (ram_templates.empty() && names.table_symbol != "kDispatchTable" &&
+        names.table_symbol.find("kBiosDispatchTable") == std::string::npos) {
+        const auto prefix = names.table_symbol.substr(0,
+            names.table_symbol.size() - std::string("kDispatchTable").size());
+        std::fprintf(f, "extern \"C\" const RuntimeNativeProgram %skNativeProgram = {"
+            "%s, %s, nullptr, 0, nullptr, 0, &image_dependencies};\n", prefix.c_str(),
+            names.table_symbol.c_str(), names.table_len_symbol.c_str());
+    }
     std::fclose(f);
     commit_generated_file(temp, path);
 }
@@ -774,15 +914,23 @@ void commit_generated_file(const std::string& temp,
 
 void write_body(const std::string& dir,
                 const std::vector<Function>& funcs,
+                const std::vector<gbarecomp::RamCodeTemplate>& ram_templates,
                 const uint8_t* rom, std::size_t rom_size,
                 uint32_t rom_base,
                 const OutputNames& names,
                 uint32_t shard_count,
                 const std::unordered_set<uint32_t>*
                     alu_immediate_override_pcs,
-                const std::unordered_set<uint64_t>* mod_function_hook_keys) {
+                const std::unordered_set<uint64_t>* mod_function_hook_keys,
+                bool native_regions, bool block_cpu_timing) {
     std::unordered_map<uint64_t, std::string> name_by_key;
+    const bool mutable_cartridge=std::any_of(ram_templates.begin(),ram_templates.end(),
+        [](const auto& t) { return !t.cart_function.name.empty(); });
     for (const auto& fn : funcs) {
+        const auto region=fn.addr>>24;
+        if (region==2u || region==3u || (mutable_cartridge &&
+            region>=8u && region<=13u && (fn.addr & 0x01FFFFFFu)<0x2000u))
+            continue; // mutable targets must pass byte verification at dispatch
         uint64_t key = (static_cast<uint64_t>(fn.addr) << 1u) |
             (fn.mode == CpuMode::Thumb ? 1u : 0u);
         name_by_key[key] = fn.name;
@@ -829,6 +977,9 @@ void write_body(const std::string& dir,
         "#include \"runtime_arm.h\"\n"
         "#include \"%s\"\n\n",
         shard, shard_count, names.header.c_str());
+        if(native_regions) std::fprintf(f,
+            "#if defined(GBARECOMP_NATIVE_REGIONS) && defined(__cplusplus)\n"
+            "#include \"runtime_native_region.h\"\n#endif\n\n");
         for (const auto& fn : funcs) {
             if (shard_count > 1 &&
                 stable_shard_hash(fn) % shard_count != shard) {
@@ -845,8 +996,28 @@ void write_body(const std::string& dir,
             fn.name.c_str());
         emit_function_body(f, fn, rom, rom_size, rom_base, name_by_key,
                            alu_immediate_override_pcs,
-                           mod_function_hook_keys);
+                           mod_function_hook_keys,native_regions,block_cpu_timing);
         std::fprintf(f, "}\n\n");
+        }
+        const std::unordered_map<uint64_t, std::string> no_direct_names;
+        for (std::size_t i = shard; i < ram_templates.size(); i += shard_count) {
+            const auto& t = ram_templates[i];
+            std::fprintf(f, "/* Byte-verified ROM copy from 0x%08X */\n"
+                            "void %s(void) {\n", t.function.source_addr,
+                            t.function.name.c_str());
+            const auto body = emit_function_body_str(t.function, t.bytes.data(), t.bytes.size(),
+                t.function.source_addr, no_direct_names, alu_immediate_override_pcs, mod_function_hook_keys, true,
+                false, block_cpu_timing);
+            std::fwrite(body.data(), 1, body.size(), f);
+            std::fprintf(f, "}\n\n");
+            if (!t.cart_function.name.empty()) {
+                std::fprintf(f,"void %s(void) {\n",t.cart_function.name.c_str());
+                const auto cart_body=emit_function_body_str(t.cart_function,t.bytes.data(),t.bytes.size(),
+                    t.cart_function.source_addr,no_direct_names,alu_immediate_override_pcs,mod_function_hook_keys,true,
+                    false,block_cpu_timing);
+                std::fwrite(cart_body.data(),1,cart_body.size(),f);
+                std::fprintf(f,"}\n\n");
+            }
         }
         std::fclose(f);
         commit_generated_file(temp, path);
@@ -1124,6 +1295,19 @@ int main(int argc, char** argv) {
             finder.add_exclude(ex.addr, ex.reason);
         }
         for (const auto& jt : cfg.jump_tables) {
+            if (jt.format == gbarecomp::JumpTableFormat::U8RelThumb ||
+                jt.format == gbarecomp::JumpTableFormat::U16RelThumb) {
+                if (jt.addr < effective_rom_base ||
+                    static_cast<uint64_t>(jt.addr) +
+                        static_cast<uint64_t>(jt.count) * jt.stride >
+                        static_cast<uint64_t>(effective_rom_base) + rom.size()) {
+                    std::fprintf(stderr, "Thumb relative jump_table outside ROM\n");
+                    return 1;
+                }
+                finder.add_thumb_relative_table(jt.addr, jt.stride, jt.count, jt.base);
+                jump_table_expanded_seeds += jt.count;
+                continue;
+            }
             // Auto-exclude the table's bytes from code decoding.
             const uint32_t table_bytes = jt.count * jt.stride;
             const uint32_t table_end = jt.addr + table_bytes;
@@ -1378,6 +1562,8 @@ int main(int argc, char** argv) {
                     stats.aot_pointer_seeds,
                     stats.aot_pointer_tables,
                     stats.aot_code_copy_seeds);
+        std::printf("  aot_callbacks:         %zu seeds; %zu referenced descriptors\n",
+                    stats.aot_callback_seeds, stats.aot_callback_objects);
         std::printf("  data_ranges_honored:   %zu\n",
                     cfg.data_ranges.size() + cfg.jump_tables.size());
         std::printf("  code_copies:           %zu\n",
@@ -1395,7 +1581,7 @@ int main(int argc, char** argv) {
             std::printf("  auto_jt 0x%08X count=%u stride=%u site=0x%08X "
                         "%s %s\n",
                         jt.base, jt.count, jt.stride, jt.site_pc,
-                        jt.interworking ? "BX" : "MOVpc",
+                        jt.interworking ? "BX" : (jt.stride < 4 ? "ADDpc" : "MOVpc"),
                         jt.bounded ? "bounded" : "walked");
         }
     }
@@ -1437,7 +1623,15 @@ int main(int argc, char** argv) {
                 cli.out_dir, data_syms, cli.output_prefix);
         }
     }
-    write_header(cli.out_dir, emit_funcs, names);
+    const auto ram_templates = cli.bios_mode
+        ? std::vector<gbarecomp::RamCodeTemplate>{}
+        : gbarecomp::collect_ram_code_templates(emit_funcs, rom.data(), rom.size(),
+                                               effective_rom_base, cli.output_prefix,
+                                                 &finder.data_ranges(), &finder.code_copies(),
+                                                 &finder.constant_code_patches());
+    if (!cli.bios_mode)
+        std::printf("==> native RAM copy templates: %zu\n", ram_templates.size());
+    write_header(cli.out_dir, emit_funcs, ram_templates, names);
     uint32_t codegen_shards = cli.codegen_shards != 0
         ? cli.codegen_shards
         : (have_cfg ? cfg.program.codegen_shards : 0u);
@@ -1455,7 +1649,7 @@ int main(int argc, char** argv) {
                 "cartridges; selecting adaptive shards\n");
         }
         codegen_shards = gbarecomp::choose_auto_codegen_shards(
-            emit_funcs.size());
+            emit_funcs.size() + ram_templates.size());
     }
     if (!cli.bios_mode) {
         std::printf("==> codegen shards: %u%s\n", codegen_shards,
@@ -1477,13 +1671,13 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    write_body(cli.out_dir, emit_funcs, rom.data(), rom.size(), effective_rom_base,
+    write_body(cli.out_dir, emit_funcs, ram_templates, rom.data(), rom.size(), effective_rom_base,
                names, codegen_shards,
                alu_immediate_override_pcs.empty()
                    ? nullptr : &alu_immediate_override_pcs,
                mod_function_hook_keys.empty()
-                   ? nullptr : &mod_function_hook_keys);
-    write_dispatch_table(cli.out_dir, emit_funcs, names);
+                   ? nullptr : &mod_function_hook_keys,cli.native_regions,cli.block_cpu_timing);
+    write_dispatch_table(cli.out_dir, emit_funcs, ram_templates, names, effective_rom_base, rom.size());
     std::printf("==> wrote %s/{%s, %s%s, %s}\n",
                 cli.out_dir.c_str(),
                 names.header.c_str(),

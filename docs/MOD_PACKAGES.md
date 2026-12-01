@@ -108,6 +108,16 @@ feature = "adaptive-view"
 id = "example.adaptive-view"
 ```
 
+### Diagnostic replay capture
+
+A trusted diagnostic feature can call `gba_mod_set_diagnostic_replay_enabled(1)`
+when activated and set it to `0` in its reset callback. Each activation pass
+clears the request to `-1` (no catalog request), preserving the title and
+`config.ini` defaults for other games. A committed catalog request takes
+precedence over those defaults; an explicit `GBARECOMP_DIAGNOSTICS` environment
+override still wins. Capture eligibility checks, including the cheat exclusion,
+remain in effect. This controls recording only, never diagnostic playback.
+
 ### User-owned required assets
 
 An enabled package may require a separately dumped, user-owned file without
@@ -166,6 +176,74 @@ label = "Enhanced"
 ```
 
 Supported types are `boolean`, `choice`, and bounded `integer`.
+
+### HQx pixel smoothing
+
+Titles can offer the replaceable HQx library as one default-off feature with a
+`choice` option for HQ2x, HQ3x or HQ4x. A trusted title plugin reads its committed
+option with `gba_mod_option_value`, then calls `gbarecomp::set_hqx_scale` from
+`hq2x_filter.h` with 2, 3 or 4. A reset callback selects 0 for normal pixels.
+Only one factor can be selected. The original `set_hq2x_enabled` entry point
+continues to select 2 or 0 for existing plugins.
+
+Filtering changes only the host presentation picture, including an adaptive
+view's full logical width. It does not change the guest raster or snapshot.
+The library remains dynamically replaceable, and `gbarecomp_stage_hq2x` stages
+its complete corresponding HQx sources, build file and LGPL notices.
+
+### Cheat codes
+
+Cheats are delivered as ordinary package features; there is no separate
+cheat menu. A `[[cheat]]` record attaches CodeBreaker Advance codes to the
+feature that owns it, so the Mods page toggles them like any other feature:
+
+```toml
+[[feature]]
+id = "max-money"
+name = "Max money"
+description = "Sets your money to 99,999,999."
+group = "Cheats"
+default_enabled = false
+
+[[cheat]]
+feature = "max-money"
+format = "codebreaker"
+codes = ["8300155C E0FF", "8300155E 05F5"]
+```
+
+`codes` lists one code line per string (`XXXXXXXX YYYY`). A feature may own
+several records; they run in manifest order. The package stays data-only:
+codes are parsed by the engine's strict interpreter
+(`src/runtime/codebreaker.h`, semantics pinned to mGBA's CodeBreaker
+implementation) when the manifest is read, and the whole manifest is
+rejected before boot if any line is malformed, encrypted (type `9`), an
+unsupported `D` code, an incomplete slide/fill list, a trailing conditional,
+misaligned, or addresses unsupported device memory. EWRAM, IWRAM, palette,
+VRAM, OAM and loaded cartridge windows accept ordinary memory operations,
+including physical mirrors. IO and save-device commands have separate
+semantics and are not treated as ordinary memory writes. A cheat-owning feature
+must declare `default_enabled = false`.
+
+After **Play/Commit**, the runner re-applies the committed cheats once per
+guest frame at frame start. Programs using cartridge memory evaluate against
+a shadow view, then commit RAM and image changes together through the shared
+mod transaction. The transaction checks expected bytes, target and plan
+identity, conflicting writes and rollback. Cartridge data remains writable;
+changes to bytes used by generated native code require an exact compiled
+native profile. Regenerate older titles to supply the native dependency map.
+The original image file is never a write destination. Sparse cartridge changes
+save and restore through the normal MODS state section; a different resolved
+plan is rejected before any guest state changes. Failed frame transactions
+stop execution and report the error.
+
+With no cheat feature enabled, guest memory and frame behavior remain stock.
+Diagnostic replay capture has its own visible Mods control; it
+defaults on and retains the player's saved choice independently of cheats.
+Committed cheats also run during replay playback; use the same build, original
+ROM and Mods choices as the recording. Netplay never loads the package
+catalog, so cheats cannot desync a session; they are unavailable there by
+construction. TCP `{"cmd":"mod_cheats"}` reports the active set and the
+always-on count of frames they were applied.
 
 ## Plugin registration
 
@@ -271,6 +349,57 @@ the generic launcher control hidden and set
 `RunOptions::mod_owns_adaptive_view`; the package state then remains
 authoritative over stale config, CLI, or environment values.
 
-The initial operation vocabulary is intentionally limited to trusted
-activation plugins. Future guarded ROM writes, asset overlays, and hooks must
-retain the same pre-boot validation and no-arbitrary-code model.
+A title may set `RunOptions::prepare_mod_rom_data` for a trusted, statically
+linked data-only enhancement. It runs once after original-cartridge validation
+and committed plugin activation, before the bus or CPU receives the process-local
+image. The default is null. The original cartridge identity and header are
+validated first; the loaded header may then be changed by the mod. The callback
+must preserve every instruction, folded literal and copied-code byte used by that title's
+generated native program; verify the actual generated corpus before using it.
+Executable changes require a separately regenerated native program instead.
+Return `Prepared` to recompute the effective image SHA-1 used by snapshots,
+diagnostic replay and the overlay cache, `Unchanged` when no preparation is
+needed, or `Failed` with a stable error string to reject launch. The runtime
+stages the callback's changes and publishes only after disposition, expected-byte
+transaction and native-profile validation succeed. Failure, exceptions and a
+callback that changes bytes while returning `Unchanged` leave the image intact.
+Original cartridge files and native saves are not rewritten by this hook.
+Online launch bypasses mod activation and this callback.
+
+For an exact code-changing variant, return `PreparedNativeProgram` instead and
+declare a `RunOptions::mod_native_programs` catalog entry containing its exact
+effective SHA-1 and a separately generated `RuntimeNativeProgram`. The catalog
+selects the cartridge dispatch table and copied-RAM templates/entries together
+before any guest fetch or cache/snapshot use. No match, duplicate matches or an
+invalid save namespace reject launch; selection resets to the stock program on
+every run. The generator's `--output-prefix` creates a linkable program without
+auto-registering a second set of RAM templates. `Prepared` retains its original
+data-only contract.
+
+Each compiled variant may declare a separate default native-save namespace.
+Supplying its owning package/feature IDs also makes the launcher's Save row and
+import/clear controls follow the staged choice. Explicit config/CLI save paths
+take precedence. Current-build states identify the effective ROM and reject a
+different program; this does not change native progress files.
+
+Trusted view plugins can read validated enabled-feature options with
+`gba_mod_option_value(package_id, feature_id, option_id)`. Values are immutable
+until the next commit/initialization; unavailable or disabled options return
+null. `gba_mod_set_view_width(width)` requests a fixed/initial logical width
+(0 clears the request); the game capability still bounds it. Activation resets
+both the adaptive and fixed-width requests. Disabling a mod-owned view restores
+240 pixels even when an old CLI or environment setting requests expansion.
+
+The expanded PPU supports up to 896 horizontal pixels (`GbaPpu::kMaxRenderWidth`),
+including 32:9 at 569 and 50:9 at 889. This is engine capacity only: each game
+still opts in through `RunOptions::max_view_width` / `max_resize_view_width`.
+The default game limit remains 240. A game may publish read-only RGB555 OBJ
+margin rows through `g_ws_obj_margin_provider`; the compositor never consumes
+them inside native X 0..239. `g_ws_authored_margin_layers` exempts these authored
+pixels from native window layer masks, as it does authored BG pixels, while
+preserving BG depth and OBJ enable. All hooks are cleared between games.
+
+Package operations remain limited to trusted activation plugins. The optional
+title callback does not load native code from packages or accept arbitrary ROM
+writes. Future operations must retain the same pre-boot validation and
+no-arbitrary-code model.

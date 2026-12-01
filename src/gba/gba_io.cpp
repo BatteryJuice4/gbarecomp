@@ -1,6 +1,8 @@
 // gba_io.cpp — see gba_io.h.
 
+#include "../armv4t/runtime_stats.h"
 #include "gba_io.h"
+#include "gba_serial_device.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -9,22 +11,40 @@
 
 #include "gba_audio.h"
 #include "gba_ppu.h"
+#include "gba_bus.h"
 #include "snapshot.h"
 
-// Always-on MMIO write-trace ring (Axis 4). File-local statics mirroring the
-// runtime_arm.cpp ring style; lazily allocated on the first write. The cycle and
-// pc stamps come from the recomp runtime globals (declared here to avoid pulling
-// the ArmCpuState layout into this lib).
+// Opt-in MMIO write-trace ring (Axis 4). File-local statics mirroring the
+// runtime_arm.cpp ring style; lazily allocated on the first captured write. The
+// cycle and pc stamps come from the recomp runtime globals (declared here to
+// avoid pulling the ArmCpuState layout into this lib).
 extern "C" unsigned long long g_runtime_cycles;
 extern "C" uint32_t runtime_current_pc(void);
 
 namespace gba {
+const char* dma_ram_implementation() {
+#if defined(GBARECOMP_DMA_RAM_HLE)
+    return "HLE (contiguous ordinary-RAM DMA)";
+#else
+    return "LLE (per-unit DMA bus service)";
+#endif
+}
 namespace {
 MmioCapEntry* g_mmio_ring  = nullptr;
 uint64_t      g_mmio_write = 0;      // total committed writes (monotonic)
-bool          g_mmio_split = false;  // suppress nested write16 from write32
+
+bool mmio_cap_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("GBARECOMP_MMIO_CAP");
+        if (value && *value && *value != '0') return true;
+        value = std::getenv("GBARECOMP_MMIO_DUMP");
+        return value && *value;
+    }();
+    return enabled;
+}
 
 inline void mmio_cap_record(uint32_t addr, uint32_t value, uint32_t size) {
+    if (!mmio_cap_enabled()) return;
     if (!g_mmio_ring) {
         g_mmio_ring = static_cast<MmioCapEntry*>(
             std::calloc(kMmioCapRingSize, sizeof(MmioCapEntry)));
@@ -40,14 +60,16 @@ inline void mmio_cap_record(uint32_t addr, uint32_t value, uint32_t size) {
 }
 }  // namespace
 
+bool gba_mmio_cap_enabled() { return mmio_cap_enabled(); }
 uint64_t gba_mmio_cap_total()  { return g_mmio_write; }
 uint64_t gba_mmio_cap_oldest() {
+    if (!mmio_cap_enabled()) return 0;
     return g_mmio_write > kMmioCapRingSize ? g_mmio_write - kMmioCapRingSize : 0;
 }
 std::size_t gba_mmio_cap_query(uint64_t start, std::size_t count,
                                MmioCapEntry* out, uint64_t& out_first) {
     out_first = start;
-    if (!g_mmio_ring || count == 0 || !out) return 0;
+    if (!mmio_cap_enabled() || !g_mmio_ring || count == 0 || !out) return 0;
     uint64_t oldest = gba_mmio_cap_oldest();
     uint64_t head   = g_mmio_write;
     if (start < oldest) start = oldest;
@@ -141,7 +163,7 @@ GbaIo::GbaIo() {
     io_[0x088] = 0x00;
     io_[0x089] = 0x02;
 }
-GbaIo::~GbaIo() = default;
+GbaIo::~GbaIo() { set_serial_device(nullptr); }
 
 namespace {
 
@@ -206,6 +228,21 @@ uint32_t GbaIo::dma_transfer_cost(uint32_t src, uint32_t dst, bool transfer_32,
     return read + write + 2u;
 }
 
+// A DMA3 aimed at the EEPROM window is one serial request, so its unit count
+// is the request length in bits: the game's own requests identify the part
+// (see GbaSave::eeprom_observe_request_length).
+static void observe_eeprom_request(armv4t::Bus* bus, int channel, uint32_t dad,
+                                   uint32_t units) {
+    if (channel != 3 || (dad >> 24) != 0x0Du) return;
+    auto* gba = dynamic_cast<GbaBus*>(bus);
+    if (!gba || !gba->save().eeprom_observe_request_length(units)) return;
+    std::fprintf(stderr,
+                 "[gbarecomp:save] EEPROM part taken from the game's requests: "
+                 "%s (%u-bit request, %zu bytes)\n",
+                 gba->save().eeprom_size() == 512u ? "4 Kbit" : "64 Kbit",
+                 units, gba->save().eeprom_size());
+}
+
 // Run a DMA channel in immediate mode.
 //
 // GBATEK § "GBA DMA Transfers":
@@ -264,6 +301,7 @@ void GbaIo::run_immediate_dma(int channel) {
 
     ++dma_runs_[channel];
     dma_words_[channel] += word_count;
+    observe_eeprom_request(bus_, channel, dad, word_count);
 
     // Always-on DMA-write watchpoint (MC-HP-002). DMA writes go straight through
     // bus_->write*, bypassing the recompiled-code runtime_trace path, so the CPU
@@ -279,7 +317,16 @@ void GbaIo::run_immediate_dma(int channel) {
 
     uint32_t s = sad;
     uint32_t d = dad;
+#if defined(GBARECOMP_DMA_RAM_HLE)
+    const bool copied = dma_watch < 0 && src_ctrl == 0 &&
+        (dest_ctrl == 0 || dest_ctrl == 3) && word_count >= 4u &&
+        dynamic_cast<GbaBus*>(bus_) &&
+        static_cast<GbaBus*>(bus_)->dma_copy_ram(s, d, word_count * step);
+    if (copied) { s += word_count * step; d += word_count * step; g_gba_stage.dma_bulk_words += word_count; }
+    else
+#endif
     for (uint32_t k = 0; k < word_count; ++k) {
+        ++g_gba_stage.dma_unit_words;
         if (transfer_32) {
             bus_->write32(d, bus_->read32(s));
         } else {
@@ -341,8 +388,18 @@ void GbaIo::run_timed_dma(int start_mode) {
         const uint32_t align_mask = transfer_32 ? ~3u : ~1u;
         uint32_t s = dma_next_source_[channel] & align_mask;
         uint32_t d = dma_next_dest_[channel] & align_mask;
+        observe_eeprom_request(bus_, channel, d, word_count);
         dma_steal_cycles_ += dma_transfer_cost(s, d, transfer_32, word_count);
+#if defined(GBARECOMP_DMA_RAM_HLE)
+        const bool copied = dma_watch < 0 && src_ctrl == 0 &&
+            (dest_ctrl == 0 || dest_ctrl == 3) && word_count >= 4u &&
+            dynamic_cast<GbaBus*>(bus_) &&
+            static_cast<GbaBus*>(bus_)->dma_copy_ram(s, d, word_count * step);
+        if (copied) { s += word_count * step; d += word_count * step; g_gba_stage.dma_bulk_words += word_count; }
+        else
+#endif
         for (uint32_t k = 0; k < word_count; ++k) {
+            ++g_gba_stage.dma_unit_words;
             if (transfer_32) bus_->write32(d, bus_->read32(s));
             else             bus_->write16(d, bus_->read16(s));
             if (dma_watch >= 0 && d == static_cast<uint32_t>(dma_watch)) {
@@ -396,6 +453,7 @@ void GbaIo::run_sound_fifo_dma(int channel) {
     dma_words_[channel] += 4;
 
     // Sound-FIFO DMA is always 4 units of 32-bit; dest (FIFO) is fixed.
+    g_gba_stage.dma_unit_words += 4;
     dma_steal_cycles_ += dma_transfer_cost(sad, dad, /*transfer_32=*/true, 4);
     uint32_t s = sad;
     for (int i = 0; i < 4; ++i) {
@@ -507,6 +565,7 @@ void GbaIo::request_irq(uint16_t bit) {
 }
 
 void GbaIo::tick_sio(uint32_t cycles) {
+    if (serial_device_) { serial_device_->tick(cycles); return; }
     if (!sio_transfer_active_) return;
     if (cycles < sio_cycles_remaining_) {
         sio_cycles_remaining_ -= cycles;
@@ -525,12 +584,19 @@ void GbaIo::tick_sio(uint32_t cycles) {
 }
 
 uint32_t GbaIo::cycles_until_next_sio_event() const {
+    if (serial_device_) return serial_device_->cycles_until_event();
     if (!sio_transfer_active_) return 0xFFFFFFFFu;
     return sio_cycles_remaining_ ? sio_cycles_remaining_ : 1u;
 }
 
 void GbaIo::set_keyinput(uint16_t keys) {
-    store_u16(&io_[IoReg::KEYINPUT], static_cast<uint16_t>(keys & 0x03FFu));
+    host_keyinput_ = static_cast<uint16_t>(keys & 0x03FFu);
+    store_u16(&io_[IoReg::KEYINPUT], composed_keyinput());
+}
+
+void GbaIo::set_synthesized_keyinput(uint16_t keys) {
+    synth_keyinput_ = static_cast<uint16_t>(keys & 0x03FFu);
+    store_u16(&io_[IoReg::KEYINPUT], composed_keyinput());
 }
 
 bool GbaIo::irq_pending() const {
@@ -579,6 +645,8 @@ void GbaIo::warn_unhandled(uint32_t off, uint32_t value, bool is_write, uint8_t 
 // ─────────────────────────────────────────────────────────────────────
 
 uint8_t GbaIo::read8(uint32_t off) {
+    if (serial_device_ && GbaSerialDevice::handles(off))
+        return static_cast<uint8_t>(serial_device_->read16(off & ~1u) >> ((off & 1u) * 8));
     if (off >= kIoSize) { warn_unhandled(off, 0, false, 1); return 0; }
     // POSTFLG: low bit is the boot flag. We're always "first boot"
     // for now, so return 0.
@@ -608,6 +676,7 @@ uint8_t GbaIo::read8(uint32_t off) {
 }
 
 uint16_t GbaIo::read16(uint32_t off) {
+    if (serial_device_ && GbaSerialDevice::handles(off)) return serial_device_->read16(off);
     if (off + 1 >= kIoSize) { warn_unhandled(off, 0, false, 2); return 0; }
     if (off == IoReg::VCOUNT) {
         return ppu_ ? ppu_->vcount() : 0;
@@ -647,6 +716,12 @@ uint32_t GbaIo::read32(uint32_t off) {
 // ─────────────────────────────────────────────────────────────────────
 
 void GbaIo::write8(uint32_t off, uint8_t v) {
+    if (serial_device_ && GbaSerialDevice::handles(off)) {
+        auto shift = (off & 1u) * 8;
+        serial_device_->write16(off & ~1u, static_cast<uint16_t>(v << shift),
+                                static_cast<uint16_t>(0xffu << shift));
+        return;
+    }
     if (off == IoReg::UNDOC_410) {
         // The retail BIOS writes FF here during reset. Hardware exposes this
         // as an undocumented 8-bit write-only register; no verified side
@@ -700,9 +775,12 @@ void GbaIo::write8(uint32_t off, uint8_t v) {
     }
 }
 
-void GbaIo::write16(uint32_t off, uint16_t v) {
+void GbaIo::write16(uint32_t off, uint16_t v) { write16_commit(off, v, /*record=*/true); }
+
+void GbaIo::write16_commit(uint32_t off, uint16_t v, bool record) {
+    if (serial_device_ && GbaSerialDevice::handles(off)) { serial_device_->write16(off, v); return; }
     if (off + 1 >= kIoSize) { warn_unhandled(off, v, true, 2); return; }
-    if (!g_mmio_split) mmio_cap_record(0x04000000u + off, v, 2);
+    if (record) mmio_cap_record(0x04000000u + off, v, 2);
     if (audio_ && off >= 0x060 && off <= 0x0AF) {
         audio_->write_io16(off, v);
     }
@@ -831,13 +909,15 @@ void GbaIo::write32(uint32_t off, uint32_t v) {
     }
     // 32-bit IO writes are routed as two 16-bit writes so the
     // per-register quirks (DISPSTAT mask, IF write-1-to-clear, etc.)
-    // apply consistently. Suppress the nested write16 MMIO-ring taps so the
+    // apply consistently. The synthetic halves pass record=false so the
     // 32-bit access is recorded as ONE size-4 entry (peer to the oracle), not
     // two size-2 sub-writes — the split is purely our internal decomposition.
-    g_mmio_split = true;
-    write16(off, static_cast<uint16_t>(v & 0xFFFF));
-    write16(off + 2, static_cast<uint16_t>((v >> 16) & 0xFFFF));
-    g_mmio_split = false;
+    // Suppression is per-call on purpose: a 32-bit write covering CNT_L+CNT_H
+    // (e.g. the FFTA DMA-helper `str r0,[r2,#8]`) kicks a transfer from the
+    // high half, and a global split flag used to swallow that transfer's
+    // destination writes — the MMIO-cap guest-DMA gap (fixed 2026-10-08).
+    write16_commit(off, static_cast<uint16_t>(v & 0xFFFF), /*record=*/false);
+    write16_commit(off + 2, static_cast<uint16_t>((v >> 16) & 0xFFFF), /*record=*/false);
 }
 
 }  // namespace gba

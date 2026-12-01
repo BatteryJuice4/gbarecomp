@@ -33,7 +33,7 @@ void GbaSave::sram_write(uint32_t off, uint8_t value) {
     std::size_t index = static_cast<std::size_t>(off) % sram_size_;
     if (sram_data_[index] != value) {
         sram_data_[index] = value;
-        dirty_ = true;
+        mark_dirty();
     }
 }
 
@@ -146,6 +146,30 @@ void GbaSave::configure_eeprom(std::size_t bytes) {
     read_bit_index_ = 0;
 }
 
+bool GbaSave::eeprom_observe_request_length(uint32_t bits) {
+    if (!eeprom_enabled_) return false;
+    uint32_t addr_bits = 0;
+    if (bits == 9u || bits == 73u) addr_bits = 6u;
+    else if (bits == 17u || bits == 81u) addr_bits = 14u;
+    if (addr_bits == 0u || addr_bits == eeprom_addr_bits_) return false;
+
+    const std::size_t bytes = (addr_bits == 6u) ? 512u : 8u * 1024u;
+    // Bytes past the new part's end read as erased; a shrink keeps the bytes
+    // the 6-bit part decodes.
+    for (std::size_t i = std::min(eeprom_size_, bytes); i < eeprom_.size(); ++i)
+        eeprom_[i] = 0xFF;
+    eeprom_size_ = bytes;
+    eeprom_addr_bits_ = addr_bits;
+    eeprom_block_mask_ = static_cast<uint32_t>((bytes / 8u) - 1u);
+    // This DMA starts a fresh request; drop any partial command framed for
+    // the other width.
+    command_bits_.clear();
+    read_active_ = false;
+    read_byte_offset_ = 0;
+    read_bit_index_ = 0;
+    return true;
+}
+
 bool GbaSave::load_eeprom_bytes(const uint8_t* data, std::size_t bytes) {
     if (!eeprom_enabled_ || (!data && bytes != 0) || bytes > eeprom_size_) {
         return false;
@@ -192,7 +216,7 @@ void GbaSave::finish_eeprom_write() {
                 (v << 1) | command_bits_[data_start + byte * 8u + bit]);
         }
         if (byte_offset + byte < eeprom_size_) {
-            if (eeprom_[byte_offset + byte] != v) dirty_ = true;
+            if (eeprom_[byte_offset + byte] != v) mark_dirty();
             eeprom_[byte_offset + byte] = v;
         }
     }
@@ -272,7 +296,9 @@ void GbaSave::configure_flash(std::size_t bytes) {
     flash_banks_ = static_cast<uint32_t>(bytes / kFlashBankBytes);
     if (flash_banks_ == 0) flash_banks_ = 1;
     flash_maker_ = 0xC2;   // Macronix
-    flash_device_ = 0x09;  // MX29L010 (1 Mbit); accepted by FLASH1M & 512K drivers
+    // The guest selects its flash driver by ID. 512-Kbit drivers (including
+    // Mario Kart: Super Circuit's) reject the 1-Mbit MX29L010 identity.
+    flash_device_ = bytes == 0x10000 ? 0x1C : 0x09;  // MX29L512 / MX29L010
     flash_state_ = FlashState::Idle;
     flash_id_mode_ = false;
     flash_bank_ = 0;
@@ -354,7 +380,7 @@ void GbaSave::flash_write(uint32_t off, uint8_t value) {
     case FlashState::EraseUnlock2: {
         if (off == 0x5555 && value == 0x10) {
             std::fill(flash_data_.begin(), flash_data_.end(), 0xFF);  // chip erase
-            dirty_ = true;
+            mark_dirty();
         } else if (value == 0x30) {
             // Sector erase: off is the 4 KB sector base within the bank.
             std::size_t base = static_cast<std::size_t>(flash_bank_) *
@@ -362,7 +388,7 @@ void GbaSave::flash_write(uint32_t off, uint8_t value) {
             for (uint32_t i = 0; i < 0x1000u; ++i) {
                 if (base + i < flash_data_.size()) flash_data_[base + i] = 0xFF;
             }
-            dirty_ = true;
+            mark_dirty();
         }
         flash_state_ = FlashState::Idle;
         break;
@@ -372,7 +398,7 @@ void GbaSave::flash_write(uint32_t off, uint8_t value) {
                               kFlashBankBytes + off;
         if (idx < flash_data_.size() && flash_data_[idx] != value) {
             flash_data_[idx] = value;
-            dirty_ = true;
+            mark_dirty();
         }
         flash_state_ = FlashState::Idle;
         break;

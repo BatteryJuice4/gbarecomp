@@ -14,6 +14,9 @@
 #pragma once
 
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 // Shared POD types + bit/constant macros (ArmCpuState, CPSR_*_BIT,
 // RUNTIME_TRACE_*, RuntimeTraceEntry, RuntimeFpEntry). Split out so the
@@ -68,6 +71,16 @@ extern RuntimeBusReadOverride g_runtime_bus_read_override;
 // dispatching a byte-verified target. nullptr preserves normal dispatch.
 typedef int (*RuntimeRamDispatchHook)(uint32_t pc, int thumb);
 extern RuntimeRamDispatchHook g_runtime_ram_dispatch_hook;
+
+// Optional read-only observer for a few exact dispatch entries (PCs without
+// the Thumb bit), called before the target runs. It must not change guest
+// state. The runtime uses it for the MP2K mixer's per-tick entry
+// (SoundMainRAM), which the audio shadow has to see at that exact point.
+typedef void (*RuntimeDispatchObserver)(uint32_t pc, int thumb);
+enum { RUNTIME_MAX_OBSERVED_PCS = 4 };
+extern RuntimeDispatchObserver g_runtime_dispatch_observer;
+extern uint32_t g_runtime_observed_pcs[RUNTIME_MAX_OBSERVED_PCS];
+extern unsigned g_runtime_observed_pc_count;
 
 // Optional game/runtime predicate for executable regions whose bytes can change
 // underneath a static dispatch entry (self-modifying RAM, banked cartridge
@@ -129,6 +142,26 @@ uint32_t runtime_mem_cycles(uint32_t addr, uint32_t width,
 uint32_t runtime_mul_cycles(uint32_t rs_value, uint32_t signed_variant,
                             uint32_t extra);
 
+// ── Opcode-fetch wait states + GamePak prefetch ────────────────────
+// instr_cycle_base charges every fetch as a zero-wait 1S. Generated code
+// adds the real fetch waits of the code region: S per instruction, N after
+// a data access or a multiply, and the refill N+S pair in the target region
+// after a PC write — the same terms Interpreter::step adds through
+// Bus::code_wait (see arm_ir.h next_fetch_nonsequential). `g_runtime_waits`
+// is the active bus's table (WAITCNT + EWRAM control): the active
+// gba::GbaBus keeps its live state here (bind_wait_table), so generated
+// code reads it with a single load.
+extern RuntimeWaitTable g_runtime_waits;
+// Refill waits for an exception return (MOVS pc / LDM ^): the restored
+// instruction set is the current mode's SPSR.T, read before the restore.
+uint32_t runtime_exception_return_refill(uint32_t target_pc);
+// rwt_prefetch_stall(g_runtime_waits, wait) - wait for the cartridge
+// instruction at `pc` (runtime_wait_model.h). A shadow re-run (widescreen
+// sidecar draws, gate validation) evaluates on a copy so the guest stays
+// bit-identical.
+uint32_t runtime_prefetch_stall_delta(uint32_t wait, uint32_t pc,
+                                      uint32_t thumb);
+
 // ── Shifter helpers ────────────────────────────────────────────────
 // Generated code uses these for data-processing operand2 shifts and
 // for register-shifted-by-register cases. They update the shifter
@@ -161,6 +194,94 @@ void runtime_dispatch(uint32_t target_pc);
 void runtime_dispatch_with_exchange(uint32_t target_pc);
 void runtime_dispatch_miss(uint32_t target_pc);
 
+// ── Guaranteed tail transfers ──────────────────────────────────────
+// Every guest transfer that never returns to its host caller (B, a computed
+// PC write, BX, LDR/LDM/POP into PC, SWI entry and the function fall-through)
+// is a C call in tail position. Native clang/gcc lower those calls to jumps
+// (sibling-call optimisation), so a guest loop that crosses function
+// boundaries costs no host stack. The WebAssembly backend does not: every
+// generated function has several `return`s and the calls stay calls, so the
+// V8 stack overflows as play time grows (docs/WEB_WASM_EXPERIMENTS.md §5).
+//
+// The generator emits those transfers through the macros below, always as a
+// complete statement at the start of a line inside a braced block (never as
+// the body of an unbraced `if`). Natively they expand to exactly the
+// historical text — `f(); return;` — so native builds, the gcc/tcc self-heal
+// overlays and MSVC see the same token stream as before. Under Emscripten
+// they become musttail returns, which clang must lower to `return_call` or
+// reject at compile time. musttail needs identical signatures, so the
+// dispatch-shaped transfers hand their argument over in g_runtime_tail_arg to
+// void(void) entry points. Set immediately before the tail call and read
+// first thing by the callee; nothing may run between. Thread-local so a
+// second thread entering the runtime (TCP server, worker) can never observe
+// or clobber the guest thread's hand-off.
+#if defined(__cplusplus)
+#  define GBARECOMP_TAIL_ARG_TLS thread_local
+#else
+#  define GBARECOMP_TAIL_ARG_TLS _Thread_local
+#endif
+extern GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_tail_arg;
+
+// AOT bodies for discovered instruction spans in mutable execution windows.
+// Fixed fields are guarded; explicitly supported immediate operands are data.
+// The byte view is observational: no bus read, open-bus update or cycle charge.
+typedef const uint8_t* (*RuntimeRamCodeView)(uint32_t address, uint32_t size);
+extern RuntimeRamCodeView g_runtime_ram_code_view;
+// A runtime owner may publish stable ordinary-RAM backing under its exact
+// observational callback. A generated activation borrows these pointers, but
+// checks the current binding and live instruction bytes on every use. Custom
+// views and cartridge mappings continue through RuntimeRamCodeView.
+typedef struct RuntimeNativeRamCodeSource {
+    RuntimeRamCodeView view;
+    const uint8_t* ewram;
+    const uint8_t* iwram;
+} RuntimeNativeRamCodeSource;
+extern RuntimeNativeRamCodeSource g_runtime_native_ram_code_source;
+typedef struct RuntimeNativeRamTemplate {
+    const uint8_t* bytes;
+    uint32_t size;
+    uint8_t thumb;
+    void (*fn)(void);
+    void (*cart_fn)(void); // optional body with live cartridge fetch/prefetch
+    const uint8_t* masks;  // null means every byte must match exactly
+} RuntimeNativeRamTemplate;
+typedef struct RuntimeNativeRamEntry {
+    uint64_t key;  // (guarded opcode bits << 1) | thumb, sorted ascending
+    uint32_t template_index;
+    uint32_t offset;
+} RuntimeNativeRamEntry;
+void runtime_register_native_ram_templates(
+    const RuntimeNativeRamTemplate* templates, uint32_t template_count,
+    const RuntimeNativeRamEntry* entries, uint32_t entry_count);
+extern GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_native_ram_base;
+int runtime_native_ram_instruction_matches(uint32_t pc, uint32_t opcode,
+                                           uint32_t size);
+int runtime_native_ram_instruction_matches_masked(uint32_t pc, uint32_t opcode,
+                                                  uint32_t size, uint32_t mask);
+uint32_t runtime_native_arm_immediate(uint32_t pc);
+void runtime_dispatch_tail(void);                // runtime_dispatch(g_runtime_tail_arg)
+void runtime_dispatch_with_exchange_tail(void);  // runtime_dispatch_with_exchange(g_runtime_tail_arg)
+void runtime_swi_tail(void);                     // runtime_swi(g_runtime_tail_arg)
+
+#if defined(__EMSCRIPTEN__)
+#  if !defined(__wasm_tail_call__)
+#    error "gbarecomp: generated code needs guaranteed tail calls; compile and link with -mtail-call"
+#  endif
+#  define GBARECOMP_MUSTTAIL __attribute__((musttail))
+#  define GBARECOMP_TAIL_CALL(fn) GBARECOMP_MUSTTAIL return fn()
+#  define GBARECOMP_TAIL_DISPATCH(pc) \
+       g_runtime_tail_arg = (pc); GBARECOMP_MUSTTAIL return runtime_dispatch_tail()
+#  define GBARECOMP_TAIL_DISPATCH_WITH_EXCHANGE(pc) \
+       g_runtime_tail_arg = (pc); GBARECOMP_MUSTTAIL return runtime_dispatch_with_exchange_tail()
+#  define GBARECOMP_TAIL_SWI(imm) \
+       g_runtime_tail_arg = (imm); GBARECOMP_MUSTTAIL return runtime_swi_tail()
+#else
+#  define GBARECOMP_TAIL_CALL(fn) fn(); return
+#  define GBARECOMP_TAIL_DISPATCH(pc) runtime_dispatch(pc); return
+#  define GBARECOMP_TAIL_DISPATCH_WITH_EXCHANGE(pc) runtime_dispatch_with_exchange(pc); return
+#  define GBARECOMP_TAIL_SWI(imm) runtime_swi(imm); return
+#endif
+
 // Whole-program force-interpreter backend (co-simulation "interp" side). When
 // g_force_interp != 0, the main run loop calls runtime_force_interp_step() once
 // per guest instruction instead of dispatching generated code — interpreting the
@@ -170,8 +291,8 @@ void runtime_dispatch_miss(uint32_t target_pc);
 extern int g_force_interp;
 void runtime_force_interp_step(void);
 
-// True iff a STATIC (recompiled) dispatch-table entry exists for this guest PC
-// + instruction-set state. The on-miss bridge uses it to detect re-entry into
+// True iff a STATIC AOT entry (fixed table or byte-verified code template)
+// exists for this guest PC + instruction-set state. The bridge uses it to detect re-entry into
 // statically recompiled code and hand control back (heal-to-static) when it has
 // no reliable stop address (a top-level / exception-return miss).
 int runtime_has_static_entry(uint32_t pc, int thumb);
@@ -206,14 +327,26 @@ void runtime_call_cancel_return(uint32_t return_pc);
 // window. restore replaces the live stack wholesale (clamped to the
 // stack capacity). Returned pointer is valid until the next push/pop.
 uint32_t        runtime_call_stack_depth(void);
+// Lowest slot a guest return may match (the active IRQ floor).
+uint32_t        runtime_call_stack_floor(void);
 const uint32_t* runtime_call_stack_data(void);
 void            runtime_call_stack_restore(const uint32_t* entries,
                                            uint32_t depth);
+// Restored entries have no host frame. When the stack is full, a push evicts
+// the older half of those above the IRQ floor (loudly: stderr + trace) instead
+// of aborting; guest returns stay correct because unmatched returns dispatch.
+// Only a stack full of host-backed frames still aborts.
+extern unsigned long long g_runtime_call_return_evictions;
 
-// Always-on structured execution trace. The RUNTIME_TRACE_* kind macros
+// Structured execution trace. The RUNTIME_TRACE_* kind macros
 // and RuntimeTraceEntry are defined in runtime_arm_types.h. This records
 // diagnostic state only; it never routes execution or substitutes for
-// missing codegen.
+// missing codegen. It is disabled by default for normal gameplay; set
+// GBARECOMP_RUNTIME_TRACE=1 or one of the trace/watchpoint env vars to arm it.
+extern unsigned g_runtime_trace_enabled;
+static inline int runtime_trace_enabled(void) {
+    return g_runtime_trace_enabled != 0u;
+}
 void runtime_trace_event(uint32_t kind, uint32_t pc, uint32_t addr,
                          uint32_t value, uint32_t aux);
 void runtime_trace_reset(void);
@@ -324,6 +457,18 @@ uint32_t runtime_trace_copy_recent(RuntimeTraceEntry* out,
 void runtime_tick(uint32_t cycles);
 bool runtime_should_yield(void);
 
+// ── Block CPU timing (default generated cartridge code) ────────────────
+// Block-timed generated code charges a block's cycles and runs the yield
+// check once per block (runtime_block_boundary). Between leaders each
+// instruction tests g_runtime_slow_path and takes the boundary only when it
+// is nonzero: bit 0 is a one-shot request (a device-register store, a CPSR
+// write), bit 1 stays set while something needs instruction granularity (a
+// force-interpreter hook, the instruction fingerprint trace, a debugger PC
+// break, multi-machine session stepping). Returns true when the caller must
+// return to the dispatcher, exactly like runtime_should_yield().
+extern uint32_t g_runtime_slow_path;
+bool runtime_block_boundary(uint32_t pending_cycles);
+
 // ── Stage 2 idle-loop elision ──────────────────────────────────────
 // Emitted by codegen at the back-edge of a statically-eligible quiescent
 // loop (CodegenCtx::idle_backedge_pcs), called once per completed iteration
@@ -394,6 +539,9 @@ void runtime_irq(uint32_t return_address);
 // remains the verification oracle; HLE never becomes the oracle. This is the
 // PRINCIPLES.md "verified-enhancement HLE" carve-out: opt-in, reverts to LLE.
 extern int (*g_bios_hle_hook)(uint32_t swi_num);
+// A selected host BIOS provider may service an ARM dispatch inside firmware.
+// Returning nonzero transfers or returns the guest with no generated BIOS lookup.
+extern int (*g_bios_hle_dispatch_hook)(uint32_t pc, int thumb);
 
 // ── PSR transfer ───────────────────────────────────────────────────
 // MRS/MSR helpers. Routing through the runtime lets us validate mode
@@ -441,6 +589,60 @@ void runtime_unimplemented_op(const char* op_name, uint32_t pc);
 void runtime_init(void* bus_handle);
 void runtime_shutdown(void);
 
+// Inline fetch-wait helpers (runtime_refill_cycles, runtime_prefetch_adjust)
+// shared verbatim with the Stage-2 overlay shim.
+#include "runtime_wait_inline.h"
+
 #ifdef __cplusplus
 }  // extern "C"
+
+// This is an execution view, not a code cache. Keeping the bytes live retains
+// self-modifying stores, DMA, debugger writes and restored memory without write
+// tracking or a shadow execution. No pointer from a different binding is read.
+class RuntimeNativeRamCodeView {
+public:
+    RuntimeNativeRamCodeView() : source_(g_runtime_native_ram_code_source) {}
+
+    int matches(uint32_t pc, uint32_t opcode, uint32_t size,
+                uint32_t mask = 0xFFFFFFFFu) const {
+        const uint8_t* bytes = current_bytes(pc, size);
+        if (!bytes)
+            return runtime_native_ram_instruction_matches_masked(pc, opcode, size, mask);
+        return ((load(bytes, size) ^ opcode) & mask) == 0;
+    }
+
+    uint32_t arm_immediate(uint32_t pc) const {
+        const uint8_t* bytes = current_bytes(pc, 4u);
+        if (!bytes) return runtime_native_arm_immediate(pc);
+        const uint32_t encoded = uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8);
+        const uint32_t value = encoded & 0xFFu, rotate = ((encoded >> 8) & 15u) * 2u;
+        return rotate ? (value >> rotate) | (value << (32u - rotate)) : value;
+    }
+
+private:
+    const uint8_t* current_bytes(uint32_t pc, uint32_t size) const {
+        if ((size != 2u && size != 4u) || !source_.view ||
+            g_runtime_ram_code_view != source_.view ||
+            g_runtime_native_ram_code_source.view != source_.view) return nullptr;
+        const uint32_t region = pc >> 24;
+        const uint8_t* bytes;
+        uint32_t mask;
+        if (region == 2u) {
+            bytes = source_.ewram; mask = 0x3FFFFu;
+            if (bytes != g_runtime_native_ram_code_source.ewram) return nullptr;
+        } else if (region == 3u) {
+            bytes = source_.iwram; mask = 0x7FFFu;
+            if (bytes != g_runtime_native_ram_code_source.iwram) return nullptr;
+        } else return nullptr;
+        const uint32_t offset = pc & mask;
+        if (!bytes || offset > mask + 1u - size) return nullptr;
+        return bytes + offset;
+    }
+    static uint32_t load(const uint8_t* bytes, uint32_t size) {
+        uint32_t value = uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8);
+        if (size == 4u) value |= (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
+        return value;
+    }
+    RuntimeNativeRamCodeSource source_;
+};
 #endif

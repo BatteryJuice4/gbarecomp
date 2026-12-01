@@ -6,7 +6,9 @@
 
 #include "color_lut.h"
 
+#include <cstddef>
 #include <cmath>
+#include <cstring>
 
 namespace gbarecomp::runtime {
 namespace {
@@ -174,23 +176,18 @@ bool screen_kind_from_name(std::string_view name, ScreenKind& out) {
     return false;
 }
 
-ColorLut::ColorLut(const ColorSettings& settings) {
-    table_ = std::make_unique<std::array<std::array<uint8_t, 3>, 32768>>();
-    auto& table = *table_;
-
+ColorLut::ColorLut(const ColorSettings& settings, UploadPixelOrder upload) {
     if (settings.screen == ScreenKind::Raw) {
         passthrough_ = true;
-        for (int px = 0; px < 32768; ++px) {
-            uint8_t r = px & 31, g = (px >> 5) & 31, b = (px >> 10) & 31;
-            table[px] = {static_cast<uint8_t>(r << 3 | r >> 2),
-                         static_cast<uint8_t>(g << 3 | g >> 2),
-                         static_cast<uint8_t>(b << 3 | b >> 2)};
-        }
         return;
     }
+
+    table_ = std::make_unique<std::array<std::array<uint8_t, 3>, 32768>>();
+    auto& table = *table_;
     if (settings.screen == ScreenKind::Classic) {
         for (int px = 0; px < 32768; ++px)
             table[px] = classic_entry(static_cast<uint16_t>(px));
+        build_upload_table(upload);
         return;
     }
 
@@ -217,10 +214,16 @@ ColorLut::ColorLut(const ColorSettings& settings) {
         }
         table[px] = {quantize(out[0]), quantize(out[1]), quantize(out[2])};
     }
+    build_upload_table(upload);
 }
 
 void ColorLut::map_rgb888(const uint8_t* src, uint8_t* dst,
                           int width, int height) const {
+    if (!table_) {
+        if (dst == src) return;
+        std::memmove(dst, src, static_cast<std::size_t>(width) * height * 3u);
+        return;
+    }
     const auto& table = *table_;
     const int n = width * height;
     for (int i = 0; i < n; ++i) {
@@ -234,6 +237,68 @@ void ColorLut::map_rgb888(const uint8_t* src, uint8_t* dst,
         d[1] = e[1];
         d[2] = e[2];
     }
+}
+
+namespace {
+template<bool RedLowByte> uint32_t opaque_pixel(const uint8_t* rgb) {
+    if constexpr (RedLowByte)
+        return 0xff000000u | uint32_t(rgb[0]) | (uint32_t(rgb[1]) << 8) | (uint32_t(rgb[2]) << 16);
+    return 0xff000000u | (uint32_t(rgb[0]) << 16) | (uint32_t(rgb[1]) << 8) | uint32_t(rgb[2]);
+}
+template<bool RedLowByte, class Table>
+void pack_pixels(const uint8_t* src, uint32_t* dst, int count, const Table* table) {
+    if (!table) {
+        // Raw preserves every source bit, including filtered HD colors.
+        for (int i = 0; i < count; ++i)
+            dst[i] = opaque_pixel<RedLowByte>(src + i * 3);
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* s = src + i * 3;
+        const uint32_t index = (s[0] >> 3) | ((s[1] >> 3) << 5) | ((s[2] >> 3) << 10);
+        dst[i] = opaque_pixel<RedLowByte>((*table)[index].data());
+    }
+}
+} // namespace
+
+void ColorLut::build_upload_table(UploadPixelOrder order) {
+    if (!table_ || order == UploadPixelOrder::Rgb24) return;
+    packed_table_ = std::make_unique<std::array<uint32_t, 32768>>();
+    packed_order_ = order;
+    for (std::size_t i = 0; i < packed_table_->size(); ++i) {
+        const auto* rgb = (*table_)[i].data();
+        (*packed_table_)[i] = order == UploadPixelOrder::Abgr8888
+            ? opaque_pixel<true>(rgb) : opaque_pixel<false>(rgb);
+    }
+}
+
+void ColorLut::map_packed8888(const uint8_t* src, uint32_t* dst,
+                             int width, int height, bool red_low_byte) const {
+    const int count = width * height;
+    const auto order = red_low_byte ? UploadPixelOrder::Abgr8888 : UploadPixelOrder::Argb8888;
+    if (packed_table_ && packed_order_ == order) {
+        const auto& packed = *packed_table_;
+        for (int i = 0; i < count; ++i) {
+            const auto* s = src + i * 3;
+            const uint32_t index = (s[0] >> 3) | ((s[1] >> 3) << 5) | ((s[2] >> 3) << 10);
+            dst[i] = packed[index];
+        }
+        return;
+    }
+    if (red_low_byte) pack_pixels<true>(src, dst, count, table_.get());
+    else pack_pixels<false>(src, dst, count, table_.get());
+}
+
+const char* ColorLut::upload_implementation() {
+#if defined(GBARECOMP_WEB_HOST)
+    return "RGB888 web presentation";
+#elif !defined(GBARECOMP_HAVE_SDL2)
+    return "headless (no SDL upload)";
+#elif defined(GBARECOMP_NATIVE_PRESENTATION)
+    return "HLE (fused native texture packing; RGB24 capability fallback)";
+#else
+    return "LLE (RGB24 upload)";
+#endif
 }
 
 }  // namespace gbarecomp::runtime

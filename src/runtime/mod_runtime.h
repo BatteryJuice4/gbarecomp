@@ -5,18 +5,25 @@
 #include "../gba/foreign_screen_overlay.h"
 
 #ifdef __cplusplus
+#include <cstddef>
 #include <filesystem>
 #include <string>
+#include <vector>
+
+#include "codebreaker.h"
 
 struct RecompLauncherCModProvider;
 
 namespace gbarecomp {
 
 // Load the package catalog rooted at <exe>/mods for one verified game.
+// An optional separate state_root holds writable selections only; bundled
+// packages and resource lookup stay under root.
 bool mod_runtime_initialize(const std::filesystem::path& root,
                             const std::string& game_id,
                             const std::string& rom_sha1,
-                            std::string* error = nullptr);
+                            std::string* error = nullptr,
+                            const std::filesystem::path& state_root = {});
 
 // Validate and persist the staged feature selections for the selected ROM.
 bool mod_runtime_commit(const std::filesystem::path& rom_path = {},
@@ -32,6 +39,17 @@ const RecompLauncherCModProvider* mod_runtime_launcher_provider();
 // mod runtime and remains valid until its next initialize/commit cycle.
 const char* mod_runtime_required_asset_path(const std::string& package_id,
                                             const std::string& asset_id);
+
+// Declarative cheats ([[cheat]] records, docs/MOD_PACKAGES.md). The committed
+// set is the enabled cheat features of the last successful commit; it is
+// empty until a commit, after initialize, and whenever the catalog is not
+// loaded at all (netplay never loads it). The runner calls
+// mod_runtime_run_cheats once per guest frame only while the count is
+// non-zero, so a session without enabled cheats is byte-identical to stock.
+std::size_t mod_runtime_committed_cheat_count();
+std::vector<std::string> mod_runtime_committed_cheat_names();
+std::vector<codebreaker::NamedProgram> mod_runtime_committed_cheat_programs();
+void mod_runtime_run_cheats(const codebreaker::Memory& memory);
 
 }  // namespace gbarecomp
 #endif
@@ -50,6 +68,28 @@ int gba_mod_register_reset_callback(GBAModActivationCallback callback);
 // game's RunOptions capability gate remains authoritative.
 int gba_mod_set_adaptive_view_enabled(int enabled);
 int gba_mod_adaptive_view_enabled(void);
+
+// A trusted diagnostics feature may select replay capture for this launch.
+// -1 means no catalog request: retain the title/config default. Activation
+// clears the request before reset callbacks run. GBARECOMP_DIAGNOSTICS still
+// overrides the selection for automated runs and explicit player requests.
+int gba_mod_set_diagnostic_replay_enabled(int enabled);
+int gba_mod_diagnostic_replay_enabled(void);
+// Optional presentation density, 1..16; 0 clears the request. Reset on each
+// activation pass. This selects pixels, never HLE/LLE simulation backends.
+int gba_mod_set_internal_resolution(int scale);
+int gba_mod_internal_resolution(void);
+
+// Optional initial/fixed logical width; 0 means no plugin request. The runner
+// still clamps this to the game's capability. Reset on every activation pass.
+int gba_mod_set_view_width(int width);
+int gba_mod_view_width(void);
+
+// Immutable values from the last successful commit, only for enabled features
+// of matching packages. Null for unavailable values. Valid until next commit
+// or initialize; editing staged launcher choices does not change this snapshot.
+const char* gba_mod_option_value(const char* package_id, const char* feature_id,
+                                 const char* option_id);
 
 // Publish an immutable native-sized BGR555 foreign background for a plugin
 // that is present in the currently committed, hash-validated feature set.

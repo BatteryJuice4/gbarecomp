@@ -8,11 +8,17 @@
 // interpreter's case in src/armv4t/interpreter.cpp.
 
 #include "runtime_arm.h"
+#include "runtime_stats.h"
+#include "runtime_context.h"
 #include "symbol_lookup.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#if defined(GBARECOMP_DETAILED_PHASE_PROFILE)
+#include <chrono>
+#endif
 
 // runtime_dispatch_miss / runtime_unimplemented_op default-abort
 // implementations live in src/runtime/runtime_arm_default_aborts.cpp
@@ -29,14 +35,28 @@
 
 // Forward decls of the per-game dispatch table. Each game's
 // generated/dispatch_table.cpp defines these.
-struct DispatchEntry {
-    uint32_t addr;
-    uint8_t thumb;
-    uint8_t resume;
-    void (*fn)(void);
-};
+#include "native_program.h"
 extern "C" const DispatchEntry kDispatchTable[];
 extern "C" const unsigned kDispatchTableLen;
+namespace {
+const RuntimeNativeProgram* g_selected_native_program = nullptr;
+const RuntimeNativeImageDependencies* g_original_image_dependencies = nullptr;
+const DispatchEntry* cart_dispatch() {
+    return g_selected_native_program ? g_selected_native_program->dispatch : kDispatchTable;
+}
+unsigned cart_dispatch_count() {
+    return g_selected_native_program ? g_selected_native_program->dispatch_count : kDispatchTableLen;
+}
+}
+
+extern "C" void runtime_register_native_image_dependencies(
+        const RuntimeNativeImageDependencies* dependencies) {
+    g_original_image_dependencies = dependencies;
+}
+extern "C" const RuntimeNativeImageDependencies* runtime_native_image_dependencies() {
+    return g_selected_native_program ? g_selected_native_program->image_dependencies
+                                     : g_original_image_dependencies;
+}
 
 // BIOS dispatch table. Lives in src/runtime/generated_bios/
 // bios_dispatch_table.cpp — placeholder until `gba_recompile --bios`
@@ -59,7 +79,17 @@ extern "C" RuntimeThumbAluImmediateOverride
     g_runtime_thumb_alu_imm_override = nullptr;
 extern "C" RuntimeBusReadOverride g_runtime_bus_read_override = nullptr;
 extern "C" RuntimeRamDispatchHook g_runtime_ram_dispatch_hook = nullptr;
+extern "C" RuntimeRamCodeView g_runtime_ram_code_view = nullptr;
+extern "C" RuntimeNativeRamCodeSource g_runtime_native_ram_code_source = {};
+extern "C" RuntimeDispatchObserver g_runtime_dispatch_observer = nullptr;
+extern "C" uint32_t g_runtime_observed_pcs[RUNTIME_MAX_OBSERVED_PCS] = {};
+extern "C" unsigned g_runtime_observed_pc_count = 0;
 extern "C" RuntimeForceInterpHook g_runtime_force_interp_hook = nullptr;
+// Block CPU timing: nonzero asks block-timed generated code for an instruction
+// boundary (see runtime_arm.h). Production sets it in runtime_bus_bridge.cpp.
+extern "C" uint32_t g_runtime_slow_path = 0;
+// 0 while the firmware boot intro runs; set at the first cartridge dispatch.
+extern "C" uint32_t g_bios_cart_started = 1;
 extern "C" int g_runtime_force_interp_step_active = 0;
 
 // VBlank-start counter (defined in src/runtime/runtime_bus_bridge.cpp).
@@ -67,6 +97,10 @@ extern "C" int g_runtime_force_interp_step_active = 0;
 extern "C" unsigned long long g_runtime_vblank_starts;
 
 namespace {
+
+gbarecomp::RuntimeArmContext* g_resumable_context = nullptr;
+bool g_return_yield = false, g_dispatch_suspended = false;
+std::uint32_t g_suspended_pc = 0;
 
 constexpr uint32_t kTraceSize = 4096u;
 RuntimeTraceEntry g_trace[kTraceSize] = {};
@@ -86,6 +120,20 @@ uint32_t g_call_return_depth = 0;
 // to the live depth for the duration of the handler; should_return/cancel_return
 // never look below it. Saved/restored across nested IRQs by runtime_irq().
 uint32_t g_call_return_floor = 0;
+// Entries [0, hostless) have no host C frame waiting on them: they were live
+// when the stack was restored from a context/snapshot, which is only legal
+// outside native dispatch. Suspended multiplayer dispatch keeps such entries
+// as guest continuations (cancel_return is a no-op then), so a call the guest
+// never returns through would otherwise stay forever. They are pure host
+// unwinding hints — every generated return falls back to dispatch when no
+// entry matches — so a full stack evicts the oldest of them instead of
+// aborting. Clamped whenever the depth drops below it.
+uint32_t g_call_return_hostless = 0;
+
+void clamp_call_return_hostless() {
+    if (g_call_return_hostless > g_call_return_depth)
+        g_call_return_hostless = g_call_return_depth;
+}
 
 const char* trace_kind_name(uint32_t kind) {
     switch (kind) {
@@ -97,15 +145,39 @@ const char* trace_kind_name(uint32_t kind) {
         case RUNTIME_TRACE_IRQ:       return "irq";
         case RUNTIME_TRACE_CALL:      return "call";
         case RUNTIME_TRACE_MEM_READ:  return "mem_r";
+        case RUNTIME_TRACE_CODE_MISMATCH: return "code_mismatch";
         default:                      return "unknown";
     }
 }
 
+bool env_flag_enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && value[0] != '\0' && value[0] != '0';
+}
+
+bool env_present(const char* name) {
+    return std::getenv(name) != nullptr;
+}
+
+bool trace_enabled_from_env() {
+    return env_flag_enabled("GBARECOMP_RUNTIME_TRACE") ||
+           env_present("GBARECOMP_TRACE_ON_DISPATCH_MISS") ||
+           env_present("GBARECOMP_ABORT_ON_BIOS_WRITE") ||
+           env_present("GBARECOMP_ABORT_ON_MEM_WRITE_ADDR") ||
+           env_present("GBARECOMP_ABORT_ON_MEM_READ_HIGH") ||
+           env_present("GBARECOMP_ABORT_AFTER_BRANCHES") ||
+           env_present("GBARECOMP_ABORT_ON_BRANCH_PC");
+}
+
 }  // namespace
+
+extern "C" unsigned g_runtime_trace_enabled =
+    trace_enabled_from_env() ? 1u : 0u;
 
 extern "C" void runtime_trace_event(uint32_t kind, uint32_t pc,
                                      uint32_t addr, uint32_t value,
                                      uint32_t aux) {
+    if (!g_runtime_trace_enabled) return;
     RuntimeTraceEntry& e = g_trace[g_trace_write];
     e.seq = ++g_trace_seq;
     e.cycles = g_runtime_cycles;
@@ -256,6 +328,7 @@ extern "C" void runtime_trace_reset(void) {
     g_trace_count = 0;
     g_trace_seq = 0;
     g_runtime_cycles = 0;  // cycle clock shares the machine-reset lifecycle
+    g_runtime_trace_enabled = trace_enabled_from_env() ? 1u : 0u;
     // Arm per-instruction fingerprinting for the whole run if requested, so the
     // ring is always-on from reset (no arm-then-run latency gap) and we query it
     // after the fact. Also settable via the TCP `insn_trace` command.
@@ -304,7 +377,7 @@ extern "C" void runtime_trace_dump_recent(uint32_t max_entries) {
 
 extern "C" uint32_t runtime_trace_copy_recent(RuntimeTraceEntry* out,
                                                uint32_t max_entries) {
-    if (!out || max_entries == 0) return 0;
+    if (!out || max_entries == 0 || !g_runtime_trace_enabled) return 0;
     if (max_entries > g_trace_count) max_entries = g_trace_count;
     uint32_t start = (g_trace_write + kTraceSize - max_entries) % kTraceSize;
     for (uint32_t i = 0; i < max_entries; ++i) {
@@ -333,6 +406,7 @@ extern "C" uint32_t g_runtime_resume_pc = 0u;
 // SVC-mode exception entry; a return of 1 means the SWI was serviced in HLE and
 // the guest resumes at LR with no BIOS dispatch. 0 falls through to LLE.
 extern "C" int (*g_bios_hle_hook)(uint32_t swi_num) = nullptr;
+extern "C" int (*g_bios_hle_dispatch_hook)(uint32_t pc, int thumb) = nullptr;
 
 namespace {
 // ~8M instructions of history (~60+ PPU-frames). The recomp runs several frames
@@ -362,9 +436,65 @@ extern "C" void runtime_insn_fp(void) {
     if (g_fp_count < kFpSize) ++g_fp_count;
 }
 
+// ── SWI-return continuation ledger (issue #30 R1 containment) ────────
+// An SWI executed inside a driven IRQ handler must return to the
+// continuation the engine recorded at its SVC entry (return_address, i.e.
+// the SWI site + instruction width) — LR_svc, a banked register the guest
+// cannot legally touch. But the recomp's shared R[14] slot can be clobbered
+// by the drive loop's phantom-era stack churn before the BIOS epilogue
+// (0x184 pop {fp,ip,lr} / 0x188 movs pc,lr — disarm-verified) consumes it, so the
+// exception return lands at the IRQ-interrupted PC instead (ring-proven:
+// BIOS 0x188 -> 0x080033BA while the veneer continuation 0x814186E was
+// live; BRINGUP § true root). Stack-ordered ledger: push at runtime_swi's
+// LLE entry, pop+validate at every SVC-mode exception return (generated
+// and interpreted). A legal return matches; a mismatch keeps the recorded
+// continuation, loudly. SoftReset (SWI 00) never returns — its stale entry
+// is cleared at a real machine reset. Context switches and save/load retain
+// the active ledger; resetting the trace ring does not reset execution.
+namespace {
+using SwiReturnSlot = gbarecomp::RuntimeSwiContinuation;
+constexpr unsigned kSwiLedgerCap = gbarecomp::kRuntimeSwiLimit;
+SwiReturnSlot g_swi_ledger[kSwiLedgerCap];
+unsigned       g_swi_ledger_depth = 0;
+}  // namespace
+
+// Pop the top ledger entry and validate `new_pc` against its recorded
+// continuation. Returns the pc the SVC-mode exception return must take
+// (the recorded continuation on mismatch, else new_pc unchanged). True
+// when an override fired. R[14] is deliberately NOT touched: the legal
+// post-return LR comes from bank_in (the caller's restored LR), and the
+// recorded continuation can be a `bx lr` site — writing it into R[14]
+// would self-loop that branch. The ledger guards the PC target only.
+static bool swi_ledger_validate(uint32_t new_pc, uint32_t* out_pc) {
+    *out_pc = new_pc;
+    if (g_swi_ledger_depth == 0) return false;
+    const SwiReturnSlot slot = g_swi_ledger[--g_swi_ledger_depth];
+    if ((new_pc & ~1u) == (slot.continuation & ~1u)) return false;
+    std::fprintf(stderr,
+        "runtime_arm: SWI-return ledger override: SVC return wants "
+        "pc=0x%08X but the SWI at 0x%08X recorded continuation "
+        "0x%08X — keeping the recorded continuation (issue #30 R1)\n",
+        new_pc, slot.return_pc, slot.continuation);
+    *out_pc = slot.continuation & ~1u;
+    return true;
+}
+
+static void swi_ledger_push(uint32_t continuation, uint32_t return_pc) {
+    if (g_swi_ledger_depth >= kSwiLedgerCap) {
+        // Overflow only reachable via nested SoftReset-style non-returns;
+        // drop the oldest (a legal return never consults beyond its own
+        // entry, so only stale entries are lost).
+        std::memmove(&g_swi_ledger[0], &g_swi_ledger[1],
+                     (kSwiLedgerCap - 1u) * sizeof(SwiReturnSlot));
+        --g_swi_ledger_depth;
+    }
+    g_swi_ledger[g_swi_ledger_depth++] = {continuation, return_pc};
+}
+
 extern "C" void runtime_fp_reset(void) {
     g_fp_write = 0;
     g_fp_count = 0;
+    // Trace reset also runs after load; execution continuations survive it.
 }
 
 extern "C" uint32_t runtime_fp_count(void) { return g_fp_count; }
@@ -773,6 +903,14 @@ namespace {
 // and THUMB entries, so scan the equal-address run for CPSR.T.
 const DispatchEntry* lookup_in(const DispatchEntry* table, unsigned len,
                                uint32_t pc, bool thumb) {
+    // Both generated tables are immutable for this executable. Resume PCs in
+    // hot guest loops need not repeat a binary search at every native slice.
+    // Cache hits validate table, PC and mode; this is disposable host metadata.
+    struct CachedEntry { const DispatchEntry* table=nullptr; const DispatchEntry* entry=nullptr; };
+    static CachedEntry cache[4096];
+    auto& cached=cache[((pc>>1)^(pc>>12)^unsigned(thumb))&4095];
+    if (cached.table==table && cached.entry && cached.entry->addr==pc &&
+        (cached.entry->thumb!=0)==thumb) return cached.entry;
     unsigned lo = 0, hi = len;
     while (lo < hi) {
         unsigned mid = (lo + hi) >> 1u;
@@ -780,7 +918,9 @@ const DispatchEntry* lookup_in(const DispatchEntry* table, unsigned len,
         else                       hi = mid;
     }
     for (unsigned i = lo; i < len && table[i].addr == pc; ++i) {
-        if ((table[i].thumb != 0) == thumb) return &table[i];
+        if ((table[i].thumb != 0) == thumb) {
+            cached={table,&table[i]}; return &table[i];
+        }
     }
     return nullptr;
 }
@@ -793,130 +933,343 @@ constexpr uint32_t kBiosRegionEnd = 0x00004000u;
 
 }  // namespace
 
-extern "C" void runtime_dispatch(uint32_t target_pc) {
+extern "C" {
+GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_tail_arg = 0u;
+GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_native_ram_base = 0u;
+}
+
+namespace {
+
+const RuntimeNativeRamTemplate* g_native_ram_templates = nullptr;
+const RuntimeNativeRamEntry* g_native_ram_entries = nullptr;
+uint32_t g_native_ram_template_count = 0, g_native_ram_entry_count = 0;
+RuntimeNativeProgram g_original_ram_program{};
+struct NativeRamCache {
+    uint32_t pc = 0, base = 0;
+    const RuntimeNativeRamEntry* entry = nullptr;
+};
+NativeRamCache g_native_ram_cache[256];
+
+bool guarded_code_address(uint32_t pc, bool thumb) {
+    return g_native_ram_template_count && g_runtime_ram_code_view &&
+        g_runtime_ram_code_view(pc,thumb ? 2u : 4u);
+}
+
+const RuntimeNativeRamEntry* lookup_native_ram(uint32_t pc, bool thumb,
+                                               uint32_t* base_out) {
+    const auto region=pc >> 24;
+    const bool cartridge=region>=8u && region<=13u;
+    if ((region != 2u && region != 3u && !cartridge) ||
+        (pc & (thumb ? 1u : 3u)) || !g_runtime_ram_code_view ||
+        !g_native_ram_entry_count) return nullptr;
+    auto matches = [&](const RuntimeNativeRamEntry& e, uint32_t base) {
+        if (e.template_index >= g_native_ram_template_count) return false;
+        const auto& t = g_native_ram_templates[e.template_index];
+        if ((t.thumb != 0) != thumb || e.offset >= t.size ||
+            (cartridge ? !t.cart_fn : !t.fn)) return false;
+        const auto* bytes = g_runtime_ram_code_view(base, t.size);
+        if (!bytes) return false;
+        bool equal=t.masks ? true : std::memcmp(bytes,t.bytes,t.size)==0;
+        if (t.masks) for (uint32_t n=0;n<t.size;++n)
+            equal &= ((bytes[n]^t.bytes[n]) & t.masks[n])==0;
+        if (equal) return true;
+        if (runtime_trace_enabled()) {
+            for (uint32_t n=0;n<t.size;++n)
+                if (((bytes[n]^t.bytes[n]) & (t.masks ? t.masks[n] : 0xFFu))!=0) {
+                runtime_trace_event(RUNTIME_TRACE_CODE_MISMATCH,pc,base+n,
+                                    bytes[n],t.bytes[n]);
+                break;
+            }
+        }
+        return false;
+    };
+    auto& cached = g_native_ram_cache[((pc >> 1) ^ (pc >> 11)) & 255u];
+    if (cached.pc == pc && cached.entry && matches(*cached.entry, cached.base)) {
+        *base_out = cached.base;
+        return cached.entry;
+    }
+    const uint32_t step = thumb ? 2u : 4u;
+    const auto* bytes = g_runtime_ram_code_view(pc, step);
+    if (!bytes) return nullptr;
+    uint32_t opcode = 0;
+    for (uint32_t b = 0; b < step; ++b) opcode |= uint32_t(bytes[b]) << (8u*b);
+    const uint64_t keys[] = {(uint64_t(opcode) << 1) | unsigned(thumb),
+                            uint64_t(opcode & ~0xFFFu) << 1};
+    for (unsigned search=0;search<(thumb || !(opcode & 0xFFFu) ? 1u : 2u);++search) {
+    const uint64_t key=keys[search];
+    uint32_t lo = 0, hi = g_native_ram_entry_count;
+    while (lo < hi) {
+        const auto mid = lo + (hi-lo)/2;
+        if (g_native_ram_entries[mid].key < key) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint32_t i = lo; i < g_native_ram_entry_count &&
+                         g_native_ram_entries[i].key == key; ++i) {
+        const auto& e = g_native_ram_entries[i];
+        if (e.offset > pc) continue;
+        const uint32_t base = pc - e.offset;
+        if (base >> 24 != pc >> 24 || !matches(e, base)) continue;
+        cached = {pc, base, &e};
+        *base_out = base;
+        return &e;
+    }
+    }
+    return nullptr;
+}
+
+// Everything runtime_dispatch does before entering generated code. Returns the
+// entry to call, or nullptr when the transfer already completed here (force-
+// interpreter bridge, RAM hook, self-heal overlay or dispatch miss). Shared by
+// runtime_dispatch and runtime_dispatch_tail so the two stay identical.
+const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
+    // Preserve the resumable dispatcher yield boundary.
+    if (gbarecomp::runtime_dispatch_suspended()) return nullptr;
     // Strip THUMB bit; codegen handles the mode via cpsr_T already.
     uint32_t pc = target_pc & ~1u;
-    runtime_trace_event(RUNTIME_TRACE_DISPATCH, pc, target_pc, 0, 0);
+    // Native BIOS services start once the firmware has handed off to the
+    // cartridge; the boot intro keeps running the firmware's own code.
+    if (!g_bios_cart_started && pc >= 0x08000000u && pc < 0x0E000000u) g_bios_cart_started = 1;
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_DISPATCH, pc, target_pc, 0, 0);
 
     bool thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0;
+    for (unsigned i = 0; i < g_runtime_observed_pc_count; ++i) {
+        if (g_runtime_observed_pcs[i] == pc) {
+            g_runtime_dispatch_observer(pc, thumb ? 1 : 0);
+            break;
+        }
+    }
+    if (g_resumable_context && g_resumable_context->program_dispatch &&
+        g_resumable_context->program_dispatch(pc, thumb ? 1 : 0)) return nullptr;
     // A generated caller may enter mutable code without returning through the
     // outer run loop first. Honor the per-PC interpreter predicate at this
     // central dispatch boundary too, and use the existing whole-subtree bridge
     // so the generated call/return ABI remains balanced.
     if (g_runtime_force_interp_hook &&
         g_runtime_force_interp_hook(pc, thumb ? 1 : 0)) {
+        if (g_resumable_context)
+            throw std::logic_error("multiplayer requires native dispatch coverage");
         runtime_bridge_interpret(pc, thumb, 0u, 0u);
-        return;
+        return nullptr;
     }
-    if (pc >= 0x02000000u && pc < 0x04000000u &&
-        g_runtime_ram_dispatch_hook &&
-        g_runtime_ram_dispatch_hook(pc, thumb ? 1 : 0)) {
-        return;
+    uint32_t ram_base = 0;
+    if (const auto* ram = lookup_native_ram(pc, thumb, &ram_base)) {
+        const auto& t = g_native_ram_templates[ram->template_index];
+        // Capture placement before entering the body; nested IRQs may select
+        // another template. A resumed body derives it again from live RAM.
+        g_runtime_native_ram_base = ram_base;
+        const bool cartridge=pc>=0x08000000u;
+        g_runtime_resume_pc = ram->offset
+            ? (cartridge ? 0x08000000u : 0x03000000u)+ram->offset : 0u;
+        static GBARECOMP_TAIL_ARG_TLS DispatchEntry ram_entry;
+        ram_entry = {pc, uint8_t(thumb), uint8_t(ram->offset != 0),
+                     cartridge ? t.cart_fn : t.fn};
+        return &ram_entry;
+    }
+    if (pc >= 0x02000000u && pc < 0x04000000u && g_runtime_ram_dispatch_hook &&
+        (!g_resumable_context || !g_resumable_context->ram_dispatch_filter ||
+         g_resumable_context->ram_dispatch_filter(pc, thumb ? 1 : 0))) {
+        if (g_resumable_context && g_resumable_context->ram_dispatch_boundary)
+            g_resumable_context->ram_dispatch_boundary(pc);
+        // User callbacks need not obey the generated return-propagation ABI.
+        // A declined hook still allows its generated RAM body to use it.
+        struct CallbackYieldScope {
+            bool previous = g_return_yield;
+            CallbackYieldScope() { g_return_yield = false; }
+            ~CallbackYieldScope() { g_return_yield = previous; }
+        } callback_yield;
+        if (g_runtime_ram_dispatch_hook(pc, thumb ? 1 : 0)) return nullptr;
     }
     const DispatchEntry* entry = nullptr;
-    if (pc < kBiosRegionEnd) {
+    if (guarded_code_address(pc,thumb)) {
+        // No byte-verified body matched. A fixed mutable-code entry describes
+        // the old bytes and must not silently execute after a code rewrite.
+    } else if (pc < kBiosRegionEnd) {
+        if (g_bios_hle_dispatch_hook && g_bios_hle_dispatch_hook(pc, thumb ? 1 : 0)) {
+            ++g_gba_stage.firmware_hle;
+            return nullptr;
+        }
         entry = lookup_in(
             kBiosDispatchTable, kBiosDispatchTableLen, pc, thumb);
     } else {
-        entry = lookup_in(kDispatchTable, kDispatchTableLen, pc, thumb);
+        entry = lookup_in(cart_dispatch(), cart_dispatch_count(), pc, thumb);
     }
     if (entry) {
         g_runtime_resume_pc = entry->resume ? pc : 0u;
-        entry->fn();
-        return;
+        return entry;
     }
     // Stage-2 self-heal: third dispatch tier. After the static tables miss,
     // consult the runtime-healed native overlays before bridging. Defined in
     // src/runtime/overlay_loader.cpp (a null stub in tests/codegen/stubs.cpp,
     // since armv4t must not depend on the runtime lib). When the feature is
     // off this is a single bool check and returns 0.
-    if (overlay_try_dispatch(pc, thumb ? 1 : 0)) return;
+    if (overlay_try_dispatch(pc, thumb ? 1 : 0)) return nullptr;
+    if (g_resumable_context) {
+        char message[96];
+        std::snprintf(message,sizeof(message),"multiplayer native dispatch entry is missing: %08x (%s)",
+            pc,thumb ? "Thumb" : "ARM");
+        throw std::logic_error(message);
+    }
     runtime_dispatch_miss(target_pc);
+    return nullptr;
 }
 
-extern "C" void runtime_dispatch_with_exchange(uint32_t target_pc) {
+void exchange_instruction_set(uint32_t target_pc) {
     // Bit 0 of target indicates THUMB.
     if (target_pc & 1u) g_cpu.cpsr |= CPSR_T_BIT;
     else                g_cpu.cpsr &= ~CPSR_T_BIT;
-    runtime_trace_event(RUNTIME_TRACE_EXCHANGE, target_pc & ~1u, target_pc, 0, 0);
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_EXCHANGE, target_pc & ~1u, target_pc,
+                            0, 0);
+}
+
+}  // namespace
+
+#if defined(GBARECOMP_DETAILED_PHASE_PROFILE)
+namespace {
+unsigned long long dispatch_resolve_ns=0, dispatch_resolve_calls=0;
+const DispatchEntry* profiled_dispatch_resolve(uint32_t pc) {
+    static const bool enabled=[] {
+        const char* value=std::getenv("GBARECOMP_PHASE_PROF");
+        const bool on=value && !(value[0]=='0' && value[1]=='\0');
+        if(on) std::atexit([] {
+            std::fprintf(stderr,"[phase] dispatch-resolve-including-callbacks: %llu ns over %llu calls\n",
+                dispatch_resolve_ns,dispatch_resolve_calls);
+        });
+        return on;
+    }();
+    if(!enabled) return dispatch_resolve(pc);
+    struct Sample {
+        std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+        ~Sample() {
+            dispatch_resolve_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-start).count();
+            ++dispatch_resolve_calls;
+        }
+    } sample;
+    return dispatch_resolve(pc);
+}
+}
+#define GBA_DISPATCH_RESOLVE(pc) profiled_dispatch_resolve(pc)
+#else
+#define GBA_DISPATCH_RESOLVE(pc) dispatch_resolve(pc)
+#endif
+
+extern "C" void runtime_dispatch(uint32_t target_pc) {
+    const DispatchEntry* entry = GBA_DISPATCH_RESOLVE(target_pc);
+    if (entry) entry->fn();
+}
+
+// Tail entry: the generated GBARECOMP_TAIL_DISPATCH stored the target in
+// g_runtime_tail_arg. Under Emscripten the call into generated code is a
+// guaranteed return_call, so a guest loop that crosses functions never grows
+// the host stack; natively it is the same sibling call runtime_dispatch makes.
+extern "C" void runtime_dispatch_tail(void) {
+    const DispatchEntry* entry = GBA_DISPATCH_RESOLVE(g_runtime_tail_arg);
+    if (!entry) return;
+    GBARECOMP_TAIL_CALL(entry->fn);
+}
+
+extern "C" void runtime_dispatch_with_exchange(uint32_t target_pc) {
+    exchange_instruction_set(target_pc);
     runtime_dispatch(target_pc);
+}
+
+extern "C" void runtime_dispatch_with_exchange_tail(void) {
+    const uint32_t target_pc = g_runtime_tail_arg;
+    exchange_instruction_set(target_pc);
+    GBARECOMP_TAIL_DISPATCH(target_pc);
 }
 
 extern "C" int runtime_has_static_entry(uint32_t pc, int thumb) {
     uint32_t a = pc & ~1u;
+    uint32_t base = 0;
+    if (lookup_native_ram(a, thumb != 0, &base)) return 1;
+    if (guarded_code_address(a,thumb != 0)) return 0;
     const DispatchEntry* entry = (a < kBiosRegionEnd)
         ? lookup_in(kBiosDispatchTable, kBiosDispatchTableLen, a, thumb != 0)
-        : lookup_in(kDispatchTable, kDispatchTableLen, a, thumb != 0);
+        : lookup_in(cart_dispatch(), cart_dispatch_count(), a, thumb != 0);
     return entry != nullptr ? 1 : 0;
 }
 
+extern "C" void runtime_register_native_ram_templates(
+    const RuntimeNativeRamTemplate* templates, uint32_t template_count,
+    const RuntimeNativeRamEntry* entries, uint32_t entry_count) {
+    // Only the unprefixed original image auto-registers during static startup.
+    g_original_ram_program = {nullptr, 0, templates, template_count, entries, entry_count};
+    runtime_select_native_program(g_selected_native_program);
+}
+
+extern "C" void runtime_select_native_program(const RuntimeNativeProgram* program) {
+    // No guest can observe a partially selected cart/RAM profile: the runner
+    // calls this before it installs bus callbacks or starts execution.
+    g_selected_native_program = program;
+    const auto& ram = program ? *program : g_original_ram_program;
+    g_native_ram_templates = ram.ram_templates;
+    g_native_ram_template_count = ram.ram_template_count;
+    g_native_ram_entries = ram.ram_entries;
+    g_native_ram_entry_count = ram.ram_entry_count;
+    for (auto& cached : g_native_ram_cache) cached = {};
+}
+
+extern "C" int runtime_native_ram_instruction_matches(uint32_t pc,
+    uint32_t opcode, uint32_t size) {
+    return runtime_native_ram_instruction_matches_masked(pc,opcode,size,0xFFFFFFFFu);
+}
+
+extern "C" int runtime_native_ram_instruction_matches_masked(uint32_t pc,
+    uint32_t opcode, uint32_t size, uint32_t mask) {
+    if (!g_runtime_ram_code_view || (size != 2u && size != 4u)) return 0;
+    const auto* bytes = g_runtime_ram_code_view(pc, size);
+    if (!bytes) return 0;
+    uint32_t actual = 0;
+    for (uint32_t b = 0; b < size; ++b) actual |= uint32_t(bytes[b]) << (8u*b);
+    return ((actual ^ opcode) & mask) == 0;
+}
+
+extern "C" uint32_t runtime_native_arm_immediate(uint32_t pc) {
+    const auto* bytes=g_runtime_ram_code_view ? g_runtime_ram_code_view(pc,4u) : nullptr;
+    if (!bytes) { runtime_unimplemented_op("native immediate view",pc); return 0; }
+    const uint32_t encoded=uint32_t(bytes[0]) | (uint32_t(bytes[1])<<8);
+    const uint32_t value=encoded & 0xFFu, rotate=((encoded>>8)&15u)*2u;
+    return rotate ? (value>>rotate)|(value<<(32u-rotate)) : value;
+}
+
+extern "C" unsigned long long g_runtime_call_return_evictions = 0;
+
 extern "C" void runtime_call_push_return(uint32_t return_pc) {
     uint32_t pc = return_pc & ~1u;
-    // Diagnostic only (GBARECOMP_CALLSTACK_TRACE=1): watch depth's trend to
-    // tell a genuine leak (monotonic growth, never returning to a low-water
-    // mark) apart from legitimate deep-but-bounded recursion.
-    static const bool cs_trace = [] {
-        const char* e = std::getenv("GBARECOMP_CALLSTACK_TRACE");
-        return e && e[0] && e[0] != '0';
-    }();
-    if (cs_trace) {
-        static uint32_t last_reported = 0;
-        static uint32_t high_water = 0;
-        if (g_call_return_depth > high_water) high_water = g_call_return_depth;
-        if (g_call_return_depth >= last_reported + 64u ||
-            g_call_return_depth + 64u <= last_reported) {
+    if (g_call_return_depth >= kCallReturnStackSize &&
+        g_call_return_hostless > g_call_return_floor) {
+        // Evict the older half of the host-less run above the IRQ floor. No
+        // IRQ continuation stores an index above the current floor, so only
+        // depth and the host-less mark move.
+        const uint32_t lo = g_call_return_floor;
+        const uint32_t n = (g_call_return_hostless - lo + 1u) / 2u;
+        std::memmove(&g_call_return_stack[lo], &g_call_return_stack[lo + n],
+                     (g_call_return_depth - lo - n) * sizeof(uint32_t));
+        g_call_return_depth -= n;
+        g_call_return_hostless -= n;
+        ++g_runtime_call_return_evictions;
+        if ((g_runtime_call_return_evictions & (g_runtime_call_return_evictions - 1u)) == 0)
             std::fprintf(stderr,
-                "callstack_trace: depth=%u floor=%u high_water=%u "
-                "push_pc=0x%08X\n",
-                g_call_return_depth, g_call_return_floor, high_water, pc);
-            last_reported = g_call_return_depth;
-        }
+                         "runtime_arm: evicted %u host-less call-return "
+                         "entries at return_pc=0x%08X (eviction #%llu)\n",
+                         n, pc, g_runtime_call_return_evictions);
+        if (runtime_trace_enabled())
+            runtime_trace_event(RUNTIME_TRACE_CALL, pc, n, g_call_return_depth, 6u);
     }
-    // A generated `bl` always pairs push_return with an explicit check-and-
-    // cancel (see the codegen pattern: push, dispatch, then either fall
-    // through on an exact PC match or runtime_call_cancel_return + return),
-    // so ordinary call/return nesting is self-cleaning and rarely gets deep.
-    // Frames that never come back at all are architectural, not a bug in
-    // isolation: a cooperative task/coroutine scheduler (a full
-    // multi-register reload ending in `bx rN`, a pattern several commercial
-    // GBA SDKs use — see game.toml's "coroutine/task-resume trampoline" note
-    // for a traced example) switches to a DIFFERENT logical thread of guest
-    // execution via runtime_dispatch_with_exchange, which has no return-PC
-    // check at all. That thread's own eventual `bx lr`/pop-pc return targets
-    // a PC from ITS OWN call history, which is essentially never still
-    // sitting on the shared shadow stack (the scheduler's and every other
-    // task's frames are on top of it, or it was itself evicted the same
-    // way when it last yielded). Those frames are simply never going to be
-    // matched by should_return again — that's a property of the guest's
-    // scheduler design, not a corruption to detect and special-case here.
-    //
-    // Once the fixed-size shadow stack fills, reclaim the single oldest
-    // (least-recently-pushed, thus least-likely-ever-to-match) entry rather
-    // than aborting a working game: shift the whole window down by one slot
-    // and bring the floor down in lockstep so it still marks the SAME
-    // logical frame boundary afterward. Ordinary short-lived nesting lives
-    // near the top of the window and is never within reach of this — only
-    // entries this stale were already permanently orphaned.
     if (g_call_return_depth >= kCallReturnStackSize) {
-        static unsigned long long evictions = 0;
-        ++evictions;
-        if ((evictions & (evictions - 1u)) == 0u) {
-            std::fprintf(stderr,
-                "runtime_arm: call-return shadow stack full (%u); evicting "
-                "oldest entry instead of aborting (eviction #%llu, this "
-                "return_pc=0x%08X) — expected for a guest cooperative task "
-                "switch; see PRINCIPLES.md \"Honest self-healing\".\n",
-                kCallReturnStackSize,
-                evictions, pc);
-        }
-        std::memmove(&g_call_return_stack[0], &g_call_return_stack[1],
-                     (kCallReturnStackSize - 1u) *
-                         sizeof(g_call_return_stack[0]));
-        --g_call_return_depth;
-        if (g_call_return_floor > 0u) --g_call_return_floor;
+        std::fprintf(stderr,
+                     "runtime_arm: generated call-return stack overflow "
+                     "at return_pc=0x%08X\n",
+                     pc);
+        runtime_trace_dump_recent(96);
+        std::abort();
     }
     g_call_return_stack[g_call_return_depth++] = pc;
-    runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc, g_call_return_depth, 1u);
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc, g_call_return_depth, 1u);
 }
 
 extern "C" int runtime_call_should_return(uint32_t target_pc) {
@@ -926,28 +1279,37 @@ extern "C" int runtime_call_should_return(uint32_t target_pc) {
     for (uint32_t i = g_call_return_depth; i != g_call_return_floor; --i) {
         uint32_t slot = i - 1u;
         if (g_call_return_stack[slot] == pc) {
-            runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc,
-                                g_call_return_depth,
-                                (slot + 1u == g_call_return_depth) ? 2u : 5u);
+            if (runtime_trace_enabled()) {
+                runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc,
+                                    g_call_return_depth,
+                                    (slot + 1u == g_call_return_depth) ? 2u : 5u);
+            }
             g_call_return_depth = slot;
+            clamp_call_return_hostless();
             return 1;
         }
     }
     uint32_t top = g_call_return_depth != 0
         ? g_call_return_stack[g_call_return_depth - 1u]
         : 0xFFFFFFFFu;
-    runtime_trace_event(RUNTIME_TRACE_CALL, pc, top, g_call_return_depth, 3u);
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_CALL, pc, top, g_call_return_depth, 3u);
     return 0;
 }
 
 extern "C" void runtime_call_cancel_return(uint32_t return_pc) {
+    // Host frames are returning because the scheduler suspended the guest;
+    // their guest continuations must survive until guest BX/POP consumes them.
+    if (gbarecomp::runtime_dispatch_suspended()) return;
     uint32_t pc = return_pc & ~1u;
     // Never pop below the active IRQ floor (an interrupted mainline frame).
     if (g_call_return_depth > g_call_return_floor &&
         g_call_return_stack[g_call_return_depth - 1u] == pc) {
-        runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc, g_call_return_depth,
-                            4u);
+        if (runtime_trace_enabled())
+            runtime_trace_event(RUNTIME_TRACE_CALL, pc, pc, g_call_return_depth,
+                                4u);
         --g_call_return_depth;
+        clamp_call_return_hostless();
     }
 }
 
@@ -960,6 +1322,10 @@ extern "C" uint32_t runtime_call_stack_depth(void) {
     return g_call_return_depth;
 }
 
+extern "C" uint32_t runtime_call_stack_floor(void) {
+    return g_call_return_floor;
+}
+
 extern "C" const uint32_t* runtime_call_stack_data(void) {
     return g_call_return_stack;
 }
@@ -969,6 +1335,8 @@ extern "C" void runtime_call_stack_restore(const uint32_t* entries,
     if (depth > kCallReturnStackSize) depth = kCallReturnStackSize;
     g_call_return_depth = depth;
     for (uint32_t i = 0; i < depth; ++i) g_call_return_stack[i] = entries[i];
+    // Restoring is only legal outside native dispatch: no host frame waits.
+    g_call_return_hostless = depth;
 }
 
 // runtime_dispatch_miss is defined in src/runtime/runtime_arm_default_aborts.cpp
@@ -1077,6 +1445,9 @@ extern "C" uint32_t runtime_mrs_spsr(void) {
 }
 
 extern "C" void runtime_msr_cpsr(uint32_t value, uint32_t mask) {
+    // A CPSR write can unmask a pending IRQ or change mode: block-timed code
+    // takes an instruction boundary next, as the exact emission would.
+    g_runtime_slow_path |= 1u;
     uint32_t bytewise = 0;
     if (mask & 1u) bytewise |= 0x000000FFu;
     if (mask & 2u) bytewise |= 0x0000FF00u;
@@ -1125,6 +1496,19 @@ extern "C" void runtime_msr_spsr(uint32_t value, uint32_t mask) {
 extern "C" uint32_t g_irq_nest_depth;
 extern "C" uint32_t g_irq_iret_depth;
 
+// Refill waits of an exception return, charged before it restores CPSR: the
+// target region's N+S fetch pair in the instruction set of the current mode's
+// SPSR (the state being restored). Interpreter::step charges the same after
+// its exception_return, from the restored CPSR.T.
+extern "C" uint32_t runtime_exception_return_refill(uint32_t target_pc) {
+    const uint32_t mode = g_cpu.cpsr & 0x1Fu;
+    uint32_t psr = g_cpu.cpsr;
+    if (mode != 0x10u && mode != 0x1Fu)
+        psr = g_cpu.banked_spsr[mode_to_bank(g_cpu.cpsr)];
+    return runtime_refill_cycles(target_pc & ~1u,
+                                 (psr & CPSR_T_BIT) ? 1u : 0u);
+}
+
 extern "C" void runtime_exception_return(uint32_t new_pc) {
     uint32_t old_cpsr = g_cpu.cpsr;
     uint32_t old_mode = old_cpsr & 0x1Fu;
@@ -1142,6 +1526,21 @@ extern "C" void runtime_exception_return(uint32_t new_pc) {
     unsigned new_bank = mode_to_bank(spsr);
     bank_in(new_bank, spsr);
 
+    // SWI-return continuation validation (issue #30 R1): a return FROM
+    // Supervisor mode is a BIOS SWI epilogue (0x184 pop {fp,ip,lr} /
+    // 0x188 movs pc,lr — disarm-verified) that must land at the
+    // continuation recorded at the SWI's SVC entry. Inside a driven
+    // IRQ handler the shared R[14] can be clobbered before the
+    // epilogue consumes it (ring-proven 2026-10-09: BIOS 0x188 ->
+    // 0x080033BA, the IRQ-interrupted mainline, instead of the
+    // recorded veneer continuation 0x814186E — the phantom-era
+    // stack churn). Keep the recorded continuation on mismatch.
+    if (old_mode == 0x13u) {
+        uint32_t ledger_pc = 0;
+        if (swi_ledger_validate(new_pc, &ledger_pc)) {
+            new_pc = ledger_pc;
+        }
+    }
     g_cpu.R[15] = new_pc;
 
     // Returning FROM IRQ mode (0x12) is the iret that ends a hardware IRQ.
@@ -1149,7 +1548,26 @@ extern "C" void runtime_exception_return(uint32_t new_pc) {
     // can tell when *its* IRQ (vs. a nested inner one) has returned. Set
     // after the bank swap so g_irq_nest_depth still reflects the level being
     // left (runtime_irq decrements only after its loop exits).
-    if (old_mode == 0x12u) g_irq_iret_depth = g_irq_nest_depth;
+    if (old_mode == 0x12u) {
+        g_irq_iret_depth = g_irq_nest_depth;
+        if (g_resumable_context) {
+            auto& stack = g_resumable_context->interrupts;
+            if (stack.empty()) throw std::logic_error("IRQ return without continuation");
+            const auto frame = stack.back();
+            stack.pop_back();
+            for (unsigned i = 0; i < 4; ++i) g_cpu.R[i] = frame.preserved[i];
+            g_cpu.R[12] = frame.preserved[4];
+            g_call_return_depth = frame.return_depth;
+            clamp_call_return_hostless();
+            g_call_return_floor = frame.return_floor;
+            g_irq_iret_depth = frame.iret_depth;
+            --g_irq_nest_depth;
+            // Generated exception-return instructions tail-return immediately.
+            // Keep the restored mainline PC while their native callers unwind.
+            gbarecomp::runtime_suspend_dispatch();
+            return;
+        }
+    }
 }
 
 extern "C" void runtime_note_interpreted_exception_return(uint32_t old_mode) {
@@ -1157,6 +1575,19 @@ extern "C" void runtime_note_interpreted_exception_return(uint32_t old_mode) {
     // of calling runtime_exception_return(). Preserve the runtime IRQ driver's
     // completion signal when an interpreted instruction returns from IRQ mode.
     if (old_mode == 0x12u) g_irq_iret_depth = g_irq_nest_depth;
+    // Same validation for a bridged SWI epilogue (runtime_bridge_interpret
+    // calls this right after the interpreter's internal exception return,
+    // with g_cpu synced): a return FROM Supervisor mode must land at the
+    // continuation recorded at the SWI's SVC entry. On mismatch keep the
+    // recorded continuation (issue #30 R1) — the interpreter's R[15] is the
+    // clobber-derived target; the caller (runtime_arm_default_aborts.cpp)
+    // reloads g_cpu into the interp CPUState immediately after this call.
+    if (old_mode == 0x13u) {
+        uint32_t ledger_pc = 0;
+        if (swi_ledger_validate(g_cpu.R[15], &ledger_pc)) {
+            g_cpu.R[15] = ledger_pc;
+        }
+    }
 }
 
 extern "C" void runtime_restore_cpsr_from_spsr(void) {
@@ -1194,12 +1625,30 @@ extern "C" void runtime_restore_cpsr_from_spsr(void) {
 // strong (production) version aborts there — that abort is the
 // "BIOS not recompiled" gate.
 
-extern "C" void runtime_swi(uint32_t swi_imm) {
+namespace {
+
+// SWI exception entry up to (not including) the BIOS vector dispatch. Returns
+// false when the opt-in HLE hook serviced the call and the guest resumes at LR.
+bool swi_enter(uint32_t swi_imm) {
     uint32_t return_address = g_cpu.R[15];
     uint32_t saved_cpsr     = g_cpu.cpsr;
-    runtime_trace_event(RUNTIME_TRACE_SWI, return_address, swi_imm, saved_cpsr, 0);
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_SWI, return_address, swi_imm,
+                            saved_cpsr, 0);
     runtime_swi_log_record(swi_imm, return_address, g_cpu.R[0], g_cpu.R[1],
                            g_cpu.R[2], g_cpu.R[14], bus_read_u32(0x03007FF8u));
+
+    // Wait states of the SWI instruction's own opcode fetch in the calling
+    // code region (the generated code leaves the whole SWI cost to us).
+    uint32_t swi_fetch = 0u;
+    {
+        const bool thumb = (saved_cpsr & CPSR_T_BIT) != 0;
+        const uint32_t region =
+            (return_address - (thumb ? 2u : 4u)) >> 24;
+        if (region <= 0xFu)
+            swi_fetch = thumb ? g_runtime_waits.s16[region]
+                              : g_runtime_waits.s32[region];
+    }
 
     // ── BIOS HLE (opt-in alternative to the recompiled/LLE BIOS) ────────
     // When an HLE handler is installed and it services this SWI, the guest
@@ -1211,12 +1660,21 @@ extern "C" void runtime_swi(uint32_t swi_imm) {
     // remains the correctness oracle; HLE is purely additive. The SWI number is
     // decoded the way the real BIOS reads it: THUMB from the low byte, ARM from
     // bits 23..16 (arm_decode stores the full 24-bit comment in swi_imm).
-    if (g_bios_hle_hook) {
+    // The firmware's own SWIs (the boot intro waiting on VBlank, for example)
+    // run the firmware: native services are for cartridge callers.
+    if (g_bios_hle_hook && g_bios_cart_started && return_address >= 0x00004000u) {
         bool thumb = (saved_cpsr & CPSR_T_BIT) != 0;
         uint32_t swi_num = thumb ? (swi_imm & 0xFFu) : ((swi_imm >> 16) & 0xFFu);
-        if (g_bios_hle_hook(swi_num)) return;
+        // The hook ticks the service's cost; the SWI instruction itself
+        // still took its 1S fetch (mGBA charges the same under HLE).
+        if (g_bios_hle_hook(swi_num)) {
+            ++g_gba_stage.swi_hle;
+            runtime_tick(1u + swi_fetch);
+            return false;
+        }
     }
 
+    ++g_gba_stage.swi_lle;
     // Switch to SVC mode. SPSR_svc gets the pre-SWI CPSR. LR_svc gets
     // the return address. R8..R12 don't change unless leaving FIQ.
     uint32_t new_cpsr =
@@ -1237,14 +1695,38 @@ extern "C" void runtime_swi(uint32_t swi_imm) {
     g_cpu.R[15]                 = 0x00000008u;
 
     // Charge the SWI instruction's own cost (instr_cycle_base(SWI) = 3:
-    // 2S+1N). Ticked here — AFTER CPSR.I is masked above — so a VBlank/
-    // timer IRQ that becomes pending during these 3 cycles stays masked
-    // until the handler re-enables it, matching the interpreter oracle
-    // (enter_swi sets I=1, then pump_step(3), then the next-boundary IRQ
-    // check sees I=1). The recompiled SWI codegen does not tick this op.
-    runtime_tick(3u);
+    // 2S+1N, the refill into the zero-wait BIOS vector) plus its own opcode
+    // fetch's wait states (swi_fetch above). Ticked here — AFTER
+    // CPSR.I is masked above — so a VBlank/timer IRQ that becomes pending
+    // during these cycles stays masked until the handler re-enables it,
+    // matching the interpreter oracle (enter_swi sets I=1, then pump_step,
+    // then the next-boundary IRQ check sees I=1). The recompiled SWI
+    // codegen does not tick this op.
+    runtime_tick(3u + swi_fetch);
 
+    // Record the SVC-return continuation for the exception-return
+    // validation above (swi_ledger_*). return_address is the SWI site +
+    // instruction width — what a legal epilogue returns to. Placed after
+    // runtime_tick (the entry cost may deliver a nested IRQ, which pushes
+    // its own state but no ledger entry) and immediately before the handler
+    // dispatch (runtime_swi / runtime_swi_tail below) so the push always
+    // pairs with this SWI's SVC entry.
+    const bool swi_from_thumb = (saved_cpsr & CPSR_T_BIT) != 0;
+    swi_ledger_push(return_address,
+                    return_address - (swi_from_thumb ? 2u : 4u));
+    return true;
+}
+
+}  // namespace
+
+extern "C" void runtime_swi(uint32_t swi_imm) {
+    if (!swi_enter(swi_imm)) return;
     runtime_dispatch(0x00000008u);
+}
+
+extern "C" void runtime_swi_tail(void) {
+    if (!swi_enter(g_runtime_tail_arg)) return;
+    GBARECOMP_TAIL_DISPATCH(0x00000008u);
 }
 
 // Count of IRQ vectorings performed by the recompiled runtime (every
@@ -1311,8 +1793,9 @@ extern "C" void runtime_irq(uint32_t return_address) {
     // vectored and how deep — used to pin the MC-HP-002 IRQ storm. Reading
     // IE/IF is side-effect-free.
     uint32_t irq_src = bus_read_u16(0x04000200u) & bus_read_u16(0x04000202u);
-    runtime_trace_event(RUNTIME_TRACE_IRQ, return_address, irq_src, saved_cpsr,
-                        g_irq_nest_depth);
+    if (runtime_trace_enabled())
+        runtime_trace_event(RUNTIME_TRACE_IRQ, return_address, irq_src,
+                            saved_cpsr, g_irq_nest_depth);
     runtime_irq_log_record(irq_src, return_address, saved_cpsr);
 
     uint32_t new_cpsr =
@@ -1360,6 +1843,18 @@ extern "C" void runtime_irq(uint32_t return_address) {
     // enclosing IRQ's) frames — see g_call_return_floor. Restored below.
     uint32_t saved_floor   = g_call_return_floor;
     g_call_return_floor    = g_call_return_depth;
+    if (g_resumable_context) {
+        gbarecomp::RuntimeIrqContinuation frame;
+        frame.preserved = {saved_r0, saved_r1, saved_r2, saved_r3, saved_r12};
+        frame.return_floor = saved_floor;
+        frame.return_depth = g_call_return_depth;
+        frame.iret_depth = saved_iret;
+        g_resumable_context->interrupts.push_back(frame);
+        // The outer dispatcher resumes the recompiled BIOS vector. The
+        // continuation, including nesting/floor state, now belongs to the GBA.
+        gbarecomp::runtime_suspend_dispatch();
+        return;
+    }
     // Whole-program interpreter mode must cover exception handlers too.
     // Previously only the main run loop honored GBARECOMP_FORCE_INTERP, while
     // IRQs always entered the generated dispatch table. Besides making the
@@ -1407,11 +1902,96 @@ extern "C" void runtime_irq(uint32_t return_address) {
 // ── Lifecycle ──────────────────────────────────────────────────────
 
 extern "C" void runtime_init(void* bus_handle) {
+    g_swi_ledger_depth = 0;
     gbarecomp::runtime_arm::g_bus_handle = bus_handle;
     g_call_return_depth = 0;
+    g_call_return_hostless = 0;
 }
 
 extern "C" void runtime_shutdown(void) {
+    g_swi_ledger_depth = 0;
     gbarecomp::runtime_arm::g_bus_handle = nullptr;
     g_call_return_depth = 0;
+    g_call_return_hostless = 0;
 }
+
+namespace gbarecomp {
+void runtime_capture_swi_context(std::vector<RuntimeSwiContinuation>& out) {
+    out.assign(g_swi_ledger, g_swi_ledger + g_swi_ledger_depth);
+}
+void runtime_restore_swi_context(const std::vector<RuntimeSwiContinuation>& in) {
+    if (in.size() > kSwiLedgerCap)
+        throw std::invalid_argument("invalid SWI continuation depth");
+    std::copy(in.begin(), in.end(), g_swi_ledger);
+    g_swi_ledger_depth = static_cast<unsigned>(in.size());
+}
+void runtime_capture_arm_context(RuntimeArmContext& out) {
+    runtime_capture_swi_context(out.swi_returns);
+    out.cpu = g_cpu;
+    out.returns.assign(g_call_return_stack, g_call_return_stack + g_call_return_depth);
+    out.return_floor = g_call_return_floor;
+    out.irq_depth = g_irq_nest_depth;
+    out.iret_depth = g_irq_iret_depth;
+    out.resume_pc = g_runtime_resume_pc;
+    out.irq_from_halt = g_runtime_irq_from_halt;
+    out.irq_entries = g_runtime_irq_entries;
+    out.immediate_override = g_runtime_thumb_alu_imm_override;
+    out.read_override = g_runtime_bus_read_override;
+    out.ram_dispatch = g_runtime_ram_dispatch_hook;
+    out.force_interp = g_runtime_force_interp_hook;
+    out.entry_hook = g_runtime_fn_entry_hook;
+    out.bios_hook = g_bios_hle_hook;
+    out.bios_dispatch_hook = g_bios_hle_dispatch_hook;
+    out.bios_cart_started = g_bios_cart_started;
+}
+void runtime_restore_arm_context(const RuntimeArmContext& in) {
+    if (in.swi_returns.size() > kSwiLedgerCap)
+        throw std::invalid_argument("invalid SWI continuation depth");
+    if (in.returns.size() > kCallReturnStackSize || in.return_floor > in.returns.size() ||
+        in.irq_depth != in.interrupts.size())
+        throw std::invalid_argument("invalid runtime execution context");
+    for (const auto& frame : in.interrupts)
+        if (frame.return_floor > frame.return_depth || frame.return_depth > in.returns.size())
+            throw std::invalid_argument("invalid IRQ continuation");
+    runtime_restore_swi_context(in.swi_returns);
+    g_cpu = in.cpu;
+    runtime_call_stack_restore(in.returns.data(), static_cast<std::uint32_t>(in.returns.size()));
+    g_call_return_floor = in.return_floor;
+    g_irq_nest_depth = in.irq_depth;
+    g_irq_iret_depth = in.iret_depth;
+    g_runtime_resume_pc = in.resume_pc;
+    g_runtime_irq_from_halt = in.irq_from_halt;
+    g_runtime_irq_entries = in.irq_entries;
+    g_runtime_thumb_alu_imm_override = in.immediate_override;
+    g_runtime_bus_read_override = in.read_override;
+    g_runtime_ram_dispatch_hook = in.ram_dispatch;
+    g_runtime_force_interp_hook = in.force_interp;
+    g_runtime_force_interp_step_active = 0;
+    g_runtime_fn_entry_hook = in.entry_hook;
+    g_bios_hle_hook = in.bios_hook;
+    g_bios_hle_dispatch_hook = in.bios_dispatch_hook;
+    g_bios_cart_started = in.bios_cart_started;
+}
+void runtime_set_resumable_context(RuntimeArmContext* context) {
+    g_resumable_context = context;
+    runtime_set_return_yield(false);
+}
+bool runtime_has_resumable_context() { return g_resumable_context != nullptr; }
+void runtime_set_return_yield(bool enabled) {
+    g_return_yield = enabled;
+    g_dispatch_suspended = false;
+}
+bool runtime_suspend_dispatch() {
+    if (!g_return_yield) throw RuntimeDispatchYield{};
+    g_suspended_pc = g_cpu.R[15];
+    g_dispatch_suspended = true;
+    return true;
+}
+bool runtime_dispatch_suspended() {
+    if (!g_dispatch_suspended) return false;
+    // Every generated instruction installs its PC before should_yield(). A
+    // caller which reached that prologue must not overwrite the callee's PC.
+    g_cpu.R[15] = g_suspended_pc;
+    return true;
+}
+} // namespace gbarecomp

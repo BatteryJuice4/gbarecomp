@@ -1,4 +1,4 @@
-// gba_save.h — STUB. Cartridge save chip controller.
+// gba_save.h — Cartridge save chip controller (SRAM, Flash, EEPROM).
 //
 // Detect on ROM scan: the standard heuristic is to grep the ROM for
 // SRAM_Vnnn / FLASH_Vnnn / FLASH512_Vnnn / FLASH1M_Vnnn / EEPROM_Vnnn
@@ -45,11 +45,24 @@ public:
     void eeprom_write_bit(uint16_t value);
     uint16_t eeprom_read_bit();
 
+    // The EEPROM part is a property of the cartridge and the game's request
+    // DMAs reveal it: a 4 Kbit part takes 6-bit block addresses (read request
+    // 9 bits, write request 73), a 64 Kbit part 14-bit (17 / 81). The
+    // configured size is only the starting assumption; each unambiguous
+    // request length settles the part. On a change the bytes the new part
+    // decodes are kept (a 4 Kbit part sees the first 512). Returns true when
+    // the part changed.
+    bool eeprom_observe_request_length(uint32_t bits);
+
     std::size_t eeprom_size() const { return eeprom_size_; }
     bool load_eeprom_bytes(const uint8_t* data, std::size_t bytes);
     std::vector<uint8_t> eeprom_bytes() const;
     bool dirty() const { return dirty_; }
     void clear_dirty() { dirty_ = false; }
+    // Bumped by every write that changes save contents. Host-side bookkeeping
+    // (not serialized): the runtime waits for it to stop moving before it
+    // flushes the battery file, so one in-game save is written once.
+    uint64_t write_seq() const { return write_seq_; }
 
     // Cartridge FLASH controller (Macronix MX29L010 1 Mbit / 128 KB, the
     // chip every pret Gen3 game uses; also models 512 Kbit / 64 KB). The
@@ -76,6 +89,7 @@ public:
     void deserialize(gbarecomp::debug::SnapshotReader& r);
 
 private:
+    friend class SimulationStateCodec;
     static constexpr std::size_t kDefaultSramSize = 32 * 1024;
     static constexpr std::size_t kMaxEepromSize = 8 * 1024;
 
@@ -85,6 +99,8 @@ private:
 
     bool eeprom_enabled_ = false;
     bool dirty_ = false;
+    uint64_t write_seq_ = 0;
+    void mark_dirty() { dirty_ = true; ++write_seq_; }
     std::size_t eeprom_size_ = 0;
     uint32_t eeprom_addr_bits_ = 0;
     uint32_t eeprom_block_mask_ = 0;

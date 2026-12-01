@@ -7,6 +7,10 @@
 // to serve bytes before the hash is verified.
 
 #include "gba_bus.h"
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+#include "gba_draw_memory.h"
+#endif
+#include <utility>
 
 #include <cstdlib>
 #include <cstdio>
@@ -41,10 +45,45 @@ void watch_write(uint32_t addr, uint32_t width, uint32_t value) {
 }
 }  // namespace
 
+namespace {
+// The bus whose wait-state table currently lives in the runtime's live copy
+// (at most one). Cleared by that bus's destructor, so the runtime never
+// unbinds a destroyed bus.
+GbaBus* g_wait_table_owner = nullptr;
+}  // namespace
+
 GbaBus::GbaBus() {
     io_dispatch_.set_audio(&audio_);
+    waits_reset(*waits_);
 }
-GbaBus::~GbaBus() = default;
+GbaBus::~GbaBus() {
+    if (g_wait_table_owner == this) g_wait_table_owner = nullptr;
+}
+
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+bool GbaBus::enable_draw_memory() {
+    if (draw_vram_alias_exposed_ || write_observer_) return false;
+    if (!draw_memory_) draw_memory_ = std::make_unique<GbaDrawMemory>();
+    return true;
+}
+void GbaBus::disable_draw_memory() { draw_memory_.reset(); }
+bool GbaBus::draw_memory_supported() const {
+    return draw_memory_ && !draw_vram_alias_exposed_ && !write_observer_;
+}
+GbaDrawMemory* GbaBus::draw_memory() {
+    return draw_memory_supported() ? draw_memory_.get() : nullptr;
+}
+void GbaBus::invalidate_draw_memory() {
+    if (draw_memory_) draw_memory_->invalidate();
+}
+bool GbaBus::try_write_draw_vram(std::size_t offset, std::span<const uint8_t> bytes) {
+    if (write_observer_ || offset > vram_.size() || bytes.size() > vram_.size() - offset)
+        return false;
+    if (!bytes.empty()) std::memmove(vram_.data() + offset, bytes.data(), bytes.size());
+    if (draw_memory_supported()) draw_memory_->mark(offset, bytes.size());
+    return true;
+}
+#endif
 
 void GbaBus::serialize(gbarecomp::debug::SnapshotWriter& w) const {
     w.bytes(ewram_.data(), ewram_.size());
@@ -57,9 +96,18 @@ void GbaBus::serialize(gbarecomp::debug::SnapshotWriter& w) const {
     w.u64(unmapped_count_);
     rtc_.serialize(w);
     matrix_.serialize(w);
+    // Wait states: WAITCNT itself lives in the IO page; the EWRAM wait is
+    // the last ACCEPTED memory-control setting (a rejected write keeps it).
+    w.u32(memctl_);
+    w.u32(waits_->n16[0x2]);
+    w.u32(waits_->last_prefetched_pc);
+    w.u32(bios_prefetch_);
 }
 
 void GbaBus::deserialize(gbarecomp::debug::SnapshotReader& r) {
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    invalidate_draw_memory();
+#endif
     r.bytes(ewram_.data(), ewram_.size());
     r.bytes(iwram_.data(), iwram_.size());
     r.bytes(pal_.data(),   pal_.size());
@@ -74,6 +122,80 @@ void GbaBus::deserialize(gbarecomp::debug::SnapshotReader& r) {
     if (r.remaining() != 0) {
         matrix_.deserialize(r);
     }
+    // Older snapshots predate the wait-state model: power-on EWRAM control
+    // and an empty prefetch buffer. WAITCNT is re-derived after the IO page
+    // loads (refresh_waitstates, called by the snapshot orchestrator).
+    waits_reset(*waits_);
+    memctl_ = 0x0D000020u;
+    if (r.remaining() != 0) {
+        memctl_ = r.u32();
+        const uint32_t ewram_wait = r.u32();
+        if (ewram_wait >= 1u && ewram_wait <= 15u)
+            waits_->n16[0x2] = static_cast<uint8_t>(ewram_wait);
+        waits_->last_prefetched_pc = r.u32();
+    }
+    bios_prefetch_ = r.remaining() ? r.u32() : 0u;
+    refresh_waitstates();
+}
+
+GbaBus* GbaBus::wait_table_owner() { return g_wait_table_owner; }
+
+void GbaBus::bind_wait_table(RuntimeWaitTable* live) {
+    if (live) {
+        if (g_wait_table_owner && g_wait_table_owner != this)
+            g_wait_table_owner->bind_wait_table(nullptr);
+        if (waits_ != live) {
+            *live = *waits_;
+            waits_ = live;
+        }
+        g_wait_table_owner = this;
+        return;
+    }
+    if (waits_ != &own_waits_) {
+        own_waits_ = *waits_;
+        waits_ = &own_waits_;
+    }
+    if (g_wait_table_owner == this) g_wait_table_owner = nullptr;
+}
+
+void GbaBus::refresh_waitstates() {
+    const uint8_t* io = io_dispatch_.raw();
+    waits_apply_waitcnt(*waits_, static_cast<uint16_t>(io[0x204] | (io[0x205] << 8)));
+    // EWRAM entries follow the accepted wait (n16[2]; 1..15 by construction).
+    waits_apply_memctl(*waits_, (15u - (waits_->n16[0x2] & 0xFu)) << 24);
+}
+
+namespace {
+bool is_memctl(std::size_t off) {
+    const std::size_t o = off & 0xFFFFu;
+    return o >= 0x800u && o < 0x804u;
+}
+}  // namespace
+
+uint32_t GbaBus::memctl_read(uint32_t off, uint8_t width) const {
+    const uint32_t shift = 8u * (off & 3u);
+    const uint32_t v = memctl_ >> shift;
+    return width == 1 ? (v & 0xFFu) : width == 2 ? (v & 0xFFFFu) : v;
+}
+
+void GbaBus::memctl_write(uint32_t off, uint32_t value, uint8_t width) {
+    const uint32_t shift = 8u * (off & 3u);
+    const uint32_t mask = (width == 1 ? 0xFFu : width == 2 ? 0xFFFFu
+                                                           : 0xFFFFFFFFu) << shift;
+    memctl_ = (memctl_ & ~mask) | ((value << shift) & mask);
+    if (mask & 0xFF000000u) waits_apply_memctl(*waits_, memctl_);
+}
+
+// WAITCNT (4000204h) is the only IO register the bus itself interprets.
+// Bits 13 and 15 are read-only zero on a GBA cartridge (mGBA io.c masks
+// writes with 0x5FFF).
+void GbaBus::note_io_write(uint32_t off, uint8_t width) {
+    if (off + width <= 0x204u || off > 0x205u) return;
+    const uint8_t* io = io_dispatch_.raw();
+    const uint16_t raw = static_cast<uint16_t>(io[0x204] | (io[0x205] << 8));
+    const uint16_t masked = static_cast<uint16_t>(raw & 0x5FFFu);
+    if (masked != raw) io_dispatch_.write16(0x204u, masked);
+    waits_apply_waitcnt(*waits_, masked);
 }
 
 namespace {
@@ -115,7 +237,21 @@ bool is_eeprom_addr(uint32_t addr, const GbaSave& save) {
 // fetching from — never recurse through the bus accessors.
 uint32_t GbaBus::prefetch_word(uint32_t pc, bool thumb) const {
     auto code32 = [&](uint32_t a) -> uint32_t {
-        if (a < 0x00004000u) return bios_ ? bios_->read32(a & 0x3FFFu) : 0u;
+        if (a < 0x00004000u) {
+            if (bios_) return bios_->read32(a);
+            if (!native_bios_) return 0u;
+            // ARM pipeline words observable at host-native firmware boundaries.
+            // See GBATEK, Reading from BIOS Memory. These are bus data only.
+            switch (a) {
+            case 0x0E4u: return 0xE129F000u;  // cartridge handoff
+            case 0x13Cu: return 0xE25EF004u;  // IRQ callback entry
+            case 0x144u: return 0xE55EC002u;  // IRQ return
+            case 0x190u: return 0xE3A02004u;  // SWI return
+            case 0x1BCu: return 0x03007FA0u;  // parked Halt
+            case 0x350u: return 0xE8BD4010u;  // parked interrupt wait
+            default: return bios_prefetch_;
+            }
+        }
         if (rom_ && a >= 0x08000000u && a < 0x0E000000u) {
             std::size_t o = (a - 0x08000000u) & 0x01FFFFFFu;
             std::size_t physical = 0;
@@ -177,6 +313,8 @@ uint8_t GbaBus::read8(uint32_t addr) {
         }
         case Region::Io:
             if (write_observer_) write_observer_->on_bus_read(addr);
+            if (is_memctl(off))
+                return static_cast<uint8_t>(memctl_read(static_cast<uint32_t>(off), 1));
             return io_dispatch_.read8(static_cast<uint32_t>(off));
         case Region::Save:
             if (save_.sram_enabled())
@@ -233,6 +371,8 @@ uint16_t GbaBus::read16(uint32_t addr) {
         }
         case Region::Io:
             if (write_observer_) write_observer_->on_bus_read(addr);
+            if (is_memctl(off))
+                return static_cast<uint16_t>(memctl_read(static_cast<uint32_t>(off), 2));
             return io_dispatch_.read16(static_cast<uint32_t>(off));
         case Region::Save:
             if (save_.sram_enabled()) {
@@ -300,6 +440,7 @@ uint32_t GbaBus::read32(uint32_t addr) {
         }
         case Region::Io:
             if (write_observer_) write_observer_->on_bus_read(addr);
+            if (is_memctl(off)) return memctl_read(static_cast<uint32_t>(off), 4);
             return io_dispatch_.read32(static_cast<uint32_t>(off));
         case Region::Save:
             if (save_.sram_enabled()) {
@@ -362,7 +503,12 @@ void GbaBus::write8(uint32_t addr, uint8_t v) {
         case Region::Iwram: iwram_[off] = v; return;
         case Region::Pal:   pal_[off]   = v; return;
         case Region::Vram:
-            if (off < vram_.size()) vram_[off] = v;
+            if (off < vram_.size()) {
+                vram_[off] = v;
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+                if (draw_memory_ && !draw_vram_alias_exposed_) draw_memory_->mark(off, 1);
+#endif
+            }
             return;
         case Region::Oam:   oam_[off] = v; return;
         case Region::Bios:
@@ -389,7 +535,12 @@ void GbaBus::write8(uint32_t addr, uint8_t v) {
             log_unmapped(addr, v, true, 1);
             return;
         case Region::Io:
+            if (is_memctl(off)) {
+                memctl_write(static_cast<uint32_t>(off), v, 1);
+                return;
+            }
             io_dispatch_.write8(static_cast<uint32_t>(off), v);
+            note_io_write(static_cast<uint32_t>(off), 1);
             return;
         case Region::Save:
             if (save_.sram_enabled()) {
@@ -421,7 +572,12 @@ void GbaBus::write16(uint32_t addr, uint16_t v) {
         case Region::Iwram: store_u16(&iwram_[off], v); return;
         case Region::Pal:   store_u16(&pal_[off], v);   return;
         case Region::Vram:
-            if (off + 1 < vram_.size()) store_u16(&vram_[off], v);
+            if (off + 1 < vram_.size()) {
+                store_u16(&vram_[off], v);
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+                if (draw_memory_ && !draw_vram_alias_exposed_) draw_memory_->mark(off, 2);
+#endif
+            }
             return;
         case Region::Oam:   store_u16(&oam_[off], v); return;
         case Region::Bios:
@@ -444,7 +600,12 @@ void GbaBus::write16(uint32_t addr, uint16_t v) {
             log_unmapped(addr, v, true, 2);
             return;
         case Region::Io:
+            if (is_memctl(off)) {
+                memctl_write(static_cast<uint32_t>(off), v, 2);
+                return;
+            }
             io_dispatch_.write16(static_cast<uint32_t>(off), v);
+            note_io_write(static_cast<uint32_t>(off), 2);
             return;
         case Region::Save:
             if (save_.sram_enabled()) {
@@ -466,6 +627,27 @@ void GbaBus::write16(uint32_t addr, uint16_t v) {
     }
 }
 
+bool GbaBus::dma_copy_ram(uint32_t src, uint32_t dst, uint32_t bytes) {
+    if (write_observer_ || !bytes) return false;
+    auto span = [&](uint32_t addr) -> std::pair<uint8_t*, std::size_t> {
+        if ((addr >> 24) == 2u) {
+            const uint32_t off = addr & 0x3FFFFu;
+            if (bytes <= ewram_.size() - off) return {ewram_.data() + off, bytes};
+        } else if ((addr >> 24) == 3u) {
+            const uint32_t off = addr & 0x7FFFu;
+            if (bytes <= iwram_.size() - off) return {iwram_.data() + off, bytes};
+        }
+        return {nullptr, 0};
+    };
+    const auto source = span(src), destination = span(dst);
+    if (!source.first || !destination.first) return false;
+    const uintptr_t s = reinterpret_cast<uintptr_t>(source.first);
+    const uintptr_t d = reinterpret_cast<uintptr_t>(destination.first);
+    if (s < d + bytes && d < s + bytes) return false;
+    std::memcpy(destination.first, source.first, bytes);
+    return true;
+}
+
 void GbaBus::write32(uint32_t addr, uint32_t v) {
     auto region = classify(addr);
     auto off    = resolve_offset(addr, region);
@@ -478,7 +660,12 @@ void GbaBus::write32(uint32_t addr, uint32_t v) {
         case Region::Iwram: store_u32(&iwram_[off], v); return;
         case Region::Pal:   store_u32(&pal_[off], v);   return;
         case Region::Vram:
-            if (off + 3 < vram_.size()) store_u32(&vram_[off], v);
+            if (off + 3 < vram_.size()) {
+                store_u32(&vram_[off], v);
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+                if (draw_memory_ && !draw_vram_alias_exposed_) draw_memory_->mark(off, 4);
+#endif
+            }
             return;
         case Region::Oam:   store_u32(&oam_[off], v); return;
         case Region::Bios:
@@ -501,7 +688,12 @@ void GbaBus::write32(uint32_t addr, uint32_t v) {
             log_unmapped(addr, v, true, 4);
             return;
         case Region::Io:
+            if (is_memctl(off)) {
+                memctl_write(static_cast<uint32_t>(off), v, 4);
+                return;
+            }
             io_dispatch_.write32(static_cast<uint32_t>(off), v);
+            note_io_write(static_cast<uint32_t>(off), 4);
             return;
         case Region::Save:
             if (save_.sram_enabled()) {
@@ -523,55 +715,45 @@ void GbaBus::write32(uint32_t addr, uint32_t v) {
     }
 }
 
-// Per-region access-cycle table. Sources:
-//   * GBATEK § "GBA Memory Map"
-//   * GBATEK § "GBA Cycle Times"
-//   * ARM7TDMI TRM § "Memory Access Cycles"
-//
-// Cycle counts assume default WAITCNT (0x0000). Bus width and
-// waitstate combine: every 16-bit-bus region costs 2 cycles per
-// 32-bit access (two consecutive halfword bus cycles); EWRAM adds
-// 2 waitstates on top of that.
-//
-// `sequential` is the ARM7TDMI "S" cycle (an access immediately
-// following another in the same area). For ARM/THUMB on the GBA
-// most regions have S=N=1 for 16-bit and 1S=1N=1 / 2S=2N=2 for
-// 32-bit, but ROM with WAITCNT > 0 gets a faster S than N. We use
-// the same value for S/N in regions where they match and split
-// only where they don't (ROM).
+// Per-region access cost: one base bus cycle plus the region's wait states
+// for the access width and sequentiality, from the live wait-state table
+// (WAITCNT for ROM/SRAM, internal memory control for EWRAM; fixed bus
+// widths elsewhere). Sources: GBATEK "GBA Memory Map", "GBA System
+// Control"; mGBA 1d201b22 memory.c. See gba_waitstates.h.
 uint32_t GbaBus::access_cycles(uint32_t addr, uint8_t width,
                                bool sequential) const {
-    // 8-bit accesses use the same cycle count as 16-bit on hardware
-    // (regions with 16-bit data buses still complete a single
-    // halfword cycle for either width).
-    uint8_t w = (width == 4) ? 4 : 2;
-    uint32_t region = (addr >> 24) & 0xFu;
-    switch (region) {
-        case 0x0:  // BIOS  (32-bit bus, 0 wait)
-        case 0x3:  // IWRAM (32-bit bus, 0 wait)
-        case 0x7:  // OAM   (32-bit bus, 0 wait)
-            return 1;
-        case 0x4:  // IO (32-bit bus, 0 wait)
-            return 1;
-        case 0x5:  // PAL   (16-bit bus, 0 wait)
-        case 0x6:  // VRAM  (16-bit bus, 0 wait)
-            return (w == 4) ? 2u : 1u;
-        case 0x2:  // EWRAM (16-bit bus, 2 wait states)
-            return (w == 4) ? 6u : 3u;
-        case 0x8: case 0x9:  // ROM WS0
-        case 0xA: case 0xB:  // ROM WS1
-        case 0xC: case 0xD:  // ROM WS2
-            // Default WAITCNT 0x0000. mGBA's waitstate tables store
-            // the external wait component (N16=4, S16=2, N32=7,
-            // S32=5); the data-access helper needs the full bus
-            // access cost, so add the one base bus cycle here.
-            if (w == 4) return sequential ? 6u : 8u;
-            return sequential ? 3u : 5u;
-        case 0xE:  // SRAM / Flash region — 8-bit bus, ~5 cycles
-            return 5;
-        default:
-            return 1;
+    return waits_access_cycles(*waits_, addr, width, sequential);
+}
+
+const uint8_t* GbaBus::native_code_view(uint32_t address,uint32_t size) const {
+    if (!size) return nullptr;
+    const uint32_t region=address>>24;
+    if (uint64_t(address)+size>(uint64_t(region+1u)<<24)) return nullptr;
+    static thread_local uint8_t scratch[64];
+    if (region==2u || region==3u) {
+        const uint32_t mask=region==2u ? 0x3FFFFu : 0x7FFFu;
+        const uint8_t* ram=region==2u ? ewram_.data() : iwram_.data();
+        const uint32_t offset=address & mask;
+        if (size<=mask+1u-offset) return ram+offset;
+        if (size>sizeof(scratch)) return nullptr;
+        for (uint32_t n=0;n<size;++n) scratch[n]=ram[(offset+n)&mask];
+        return scratch;
     }
+    const uint32_t offset=address & 0x01FFFFFFu;
+    if (region<8u || region>13u || !matrix_.active() ||
+        offset>=GbaMatrixMemory::kApertureSize || !rom_) return nullptr;
+    std::size_t first=0,last=0;
+    if (!matrix_.translate(offset,1,&first) ||
+        !matrix_.translate(uint64_t(offset)+size-1u,1,&last)) return nullptr;
+    if (size<=GbaMatrixMemory::kPageSize-(offset & (GbaMatrixMemory::kPageSize-1u)) ||
+        (size<=GbaMatrixMemory::kPageSize && last==first+size-1u)) return rom_+first;
+    if (size>sizeof(scratch)) return nullptr;
+    for (uint32_t n=0;n<size;++n) {
+        std::size_t physical=0;
+        if (!matrix_.translate(offset+n,1,&physical)) return nullptr;
+        scratch[n]=rom_[physical];
+    }
+    return scratch;
 }
 
 void GbaBus::log_unmapped(uint32_t addr, uint32_t value, bool is_write, uint8_t width) {

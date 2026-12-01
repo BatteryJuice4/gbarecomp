@@ -1,6 +1,14 @@
+<p align="center">
+  <b>R.A.I.D. — Retro AI Development</b> · a Discord for AI-assisted retro reverse-engineering, decomp &amp; recomp
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/Ad9BwSzctP"><img src=".github/raid-discord.png" alt="Join the Retro AI Development (R.A.I.D.) Discord" width="200"></a>
+</p>
+
 # GBARecomp
 
-**A general-purpose static recompiler for the Game Boy Advance.** GBARecomp
+**A beta static-recompilation framework for the Game Boy Advance.** GBARecomp
 translates ARM7TDMI ARM and Thumb machine code into C++, compiles it into a
 native application, and links it against a shared GBA hardware runtime.
 
@@ -10,10 +18,40 @@ DMA, timers, interrupts, cartridge saves, GPIO devices, and input—and retains 
 safe interpreter/self-healing tier for code that cannot yet be resolved
 statically.
 
-Projects built on GBARecomp already ship with **adaptive widescreen, versioned
-mods, GBA screen color profiles, save states, host-synchronized RTC, modern
-motion controls, Android support, and cartridge-specific hardware such as
+GBARecomp and its game integrations support **adaptive widescreen, versioned
+mods, link-cable netplay, native Wireless Adapter support, GBA screen color
+profiles, save states, host-synchronized RTC, modern motion controls, Android
+support, and cartridge-specific hardware such as
 gyroscopes and solar sensors.**
+
+**[Play a game](#public-game-builds)** · **[Create your first port](docs/GETTING_STARTED.md)**
+· [Architecture for port developers](docs/ARCHITECTURE.md). The command-line
+tools and source workflow require no AI assistant.
+
+## Mario Kart: Super Circuit and Mega Man Zero
+
+**Super Circuit** combines adaptive widescreen with optional **60 FPS track
+presentation** and higher-resolution track sampling. Sprites and HUD retain
+their original artwork. Two players can race over the emulated link cable
+with input-delay or rollback netplay; this is a two-player application
+session, rather than a claim that all four hardware ports are exposed online.
+Credit to **antimattur** for the Super Circuit decompilation work and 60 FPS
+patch foundation.
+
+<p align="center">
+  <img src="docs/assets/games/mario-kart-super-circuit-wide.png" alt="Mario Kart Super Circuit race in adaptive widescreen with higher-resolution track rendering" width="800">
+  <br><sub><b>Mario Kart: Super Circuit</b> — adaptive race view and 4x track sampling.</sub>
+</p>
+
+**Mega Man Zero** has an optional expanded stage view, with fixed and adaptive
+widths up to 480×160. Its own streamers and object/HUD integration extend the
+scene; menus retain their native layout. This remains experimental and needs
+broader mission coverage.
+
+<p align="center">
+  <img src="docs/assets/games/mega-man-zero-wide.png" alt="Mega Man Zero gameplay with additional stage scenery in an expanded view" width="800">
+  <br><sub><b>Mega Man Zero</b> — expanded stage view; original 240×160 remains available.</sub>
+</p>
 
 <table>
   <tr>
@@ -26,9 +64,13 @@ gyroscopes and solar sensors.**
   </tr>
 </table>
 
-These projects are experimental previews and byproducts of developing the
-framework. The games are the proving ground; the reusable recompiler and
-hardware runtime are the larger goal.
+**GBARecomp is beta software.** Multiple game projects use the shared runtime
+for native releases, adaptive views and linked multiplayer. Individual ports,
+hardware paths and mods retain their own experimental status and validation
+limits. The comparisons below show title-specific integrations.
+
+Screenshot provenance and feature qualifications are recorded in
+[the showcase sources](docs/SHOWCASE_SOURCES.md).
 
 ## What it is
 
@@ -61,7 +103,8 @@ the faithful 240×160 viewport toward its validated maximum while retaining the
 original 160-line height.
 
 The framework provides live resize policy, a wider PPU presentation surface,
-launcher integration, and validation tools. Each game still owns the parts
+launcher integration, and validation tools. The shared surface reaches 896×160
+(enough for 50:9); each game sets its own ceiling within it. Each game still owns the parts
 only its engine understands: background streaming, room or field boundaries,
 actor visibility, sprite clipping, camera policy, menus, and HUD placement.
 Unsupported scenes can remain at their authentic width.
@@ -82,6 +125,44 @@ authored room buffers in *The Minish Cap*, streamed stage margins in *Mega Man
 Zero* and *Super Mario Advance 2*, race presentation in *Mario Kart: Super
 Circuit*, and large authored field planes in the three *Dragon Ball Z* games.
 The default remains the native GBA view, and the enhanced modes are opt-in.
+
+## Multiplayer: Link Cable and Wireless Adapter
+
+GBARecomp supports **Link Cable** and **Wireless Adapter** multiplayer through
+`recomp-net`, with both delay-sync and whole-session rollback. Each peer runs
+the complete set of virtual GBAs and their local cable or radio domain.
+The network carries player inputs; serial transfers and radio events stay on
+the shared emulated timeline, independent of Internet latency.
+
+| Device | Current validated scope |
+|---|---|
+| **Link Cable** | Two-player, same-game multiplayer in *Pokémon Emerald* and *Mario Kart: Super Circuit*. |
+| **Wireless Adapter** | Two *Pokémon Emerald* instances enter the Union Room, discover one another and initiate contact, with deterministic replay and delay/rollback input netplay. This is an initial RFU implementation; complete wireless battle/trade flows and every adapter command are not yet qualified. |
+
+The game developer declares supported devices. The lobby host selects
+**Lobby Settings → Connection type**, and everyone joins using that device.
+Link Cable remains the default. Connection type is separate from the
+delay-sync/rollback choice and from LAN/Internet transport.
+
+Both peers currently need the same verified ROM and recomp build. Session
+snapshots include every machine, peripheral and scheduler; rollback suppresses
+catch-up audio/video and keeps speculative cartridge saves in memory. Game
+integrations choose whether independent widescreen settings are safe for netplay.
+
+Application sessions currently admit **two players**. The cable hardware model
+has four ports; the wireless domain can represent multiple groups of one parent
+and up to four children. Those hardware limits do not imply that larger online
+lobbies are enabled. Mixed cartridges (such as Emerald ↔ FireRed), Single-Pak
+multiboot and larger sessions remain future work. No ROMs or native game code
+are distributed between players.
+
+See [multiplayer architecture and validation](docs/MULTIPLAYER.md) and
+[Wireless Adapter implementation, setup and fidelity limits](docs/WIRELESS.md).
+The [mixed-cartridge design](docs/MIXED_CARTRIDGE_MULTIPLAYER.md) records the
+Pokémon cable/wireless compatibility matrix, player-limit distinctions and
+planned manifest negotiation for future cross-version sessions.
+These describe source support; existing game release binaries only include the
+features present at their pinned engine/UI versions.
 
 ## Mods
 
@@ -154,6 +235,14 @@ Color conversion is a 32,768-entry lookup applied only to the copy uploaded for
 display. It never changes emulated VRAM, the PPU framebuffer used for
 verification, or the faithful Raw output.
 
+## Diagnostic replays
+
+Windowed play records a bounded, background-written diagnostic replay (up to
+an hour of inputs, checkpoints and per-frame state fingerprints) beside the
+executable. A player's bug report becomes an exact offline reproduction that
+stops at the first divergent frame: `tools/replay_diagnostic.py`. Opt out with
+`GBARECOMP_DIAGNOSTICS=0`. See [docs/DIAGNOSTIC_REPLAY.md](docs/DIAGNOSTIC_REPLAY.md).
+
 ## Development showcase
 
 <table>
@@ -224,6 +313,20 @@ cmake --build build
 ctest --test-dir build
 ```
 
+Fresh builds use the shared tile-span scanline compositor
+(`GBARECOMP_SCANLINE_IMPLEMENTATION=HLE`). Despite the selection name it is an
+exact-equivalence fast path: it produces the same pixels as the per-pixel
+renderer. To select the per-pixel renderer, configure a separate build directory:
+
+```sh
+cmake -S . -B build-lle -DGBARECOMP_SCANLINE_IMPLEMENTATION=LLE
+```
+
+CMake preserves an existing build's cached choice. To switch an existing build
+to HLE, configure it with `-DGBARECOMP_SCANLINE_IMPLEMENTATION=HLE`. Contiguous
+ordinary-RAM DMA uses the bulk copy (`GBARECOMP_DMA_RAM_IMPLEMENTATION=HLE`) by default. See [`docs/ENGINE_HLE_DMA.md`](docs/ENGINE_HLE_DMA.md)
+for the renderer comparison and performance evidence.
+
 To build the self-contained Windows CLI ZIP, install Python 3.12 and
 PyInstaller, then run:
 
@@ -238,6 +341,46 @@ Cartridge recompilation always emits parallel `recompiled_NNN.cpp` shards. On
 Windows, the supplied Clang-MinGW toolchain and automatic ccache/sccache
 integration can reduce large clean builds substantially; see
 [`docs/BUILD_PERFORMANCE.md`](docs/BUILD_PERFORMANCE.md).
+
+## Build and test a browser bundle
+
+The browser target uses Emscripten and pthreads. The recompiler and BIOS must
+be built natively first; the generated game and runtime are then compiled to
+WebAssembly. Install and activate the Emscripten SDK (the current workflow is
+validated with 6.0.10) before running the web build:
+
+```sh
+source ~/emsdk/emsdk_env.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGBARECOMP_COMPILER_CACHE=OFF
+cmake --build build --target gba_recompile -- -j10
+build/gba_recompile --bios bios/gba_bios.bin --config bios/gba_bios.toml \
+  --out build/generated_bios
+GBARECOMP_CORE="$PWD/build/gba_recompile" python3 tools/cli.py build \
+  --rom /path/to/game.gba --output /path/to/game-recomp \
+  --config /path/to/game.toml --force
+bash packaging/web/build_web.sh /path/to/game-recomp \
+  build/generated_bios /path/to/game.gba "" /path/to/game.toml
+python3 packaging/web/serve.py /path/to/game-recomp/web 8080
+```
+
+Open `http://127.0.0.1:8080/` in a browser, choose your own game ROM and GBA
+BIOS, and press Start. The bundle contains neither file: the page checks the
+ROM against the SHA-1 it was built for and keeps both files in that browser's
+IndexedDB, so each player picks them once and a normal bundle can be
+published. The ROM argument above is only hashed. The server supplies the COOP
+and COEP headers required by WebAssembly pthreads. `index.html?autostart=1`
+starts as soon as stored files are available; the browser must still be
+allowed to start audio through a real user click when autoplay is blocked.
+
+`build_web.sh` accepts an optional fifth argument with the original TOML
+configuration. If omitted, it uses `<project>/game.toml` when present and
+otherwise writes an empty `runtime.toml`; passing a missing explicit file is an
+error. Runtime settings are copied to the bundle, while local ROM/BIOS/save
+paths are omitted. For local testing only, `--embed-private-rom` builds a
+`web-PRIVATE` bundle with the ROM and BIOS inside (never publish it), and
+`--dev` enables `?args=` / `?env=` URL parameters on localhost. See
+[`packaging/web/README.md`](packaging/web/README.md) for isolated build
+directories, cache behavior, validation commands and browser troubleshooting.
 
 ## Architecture
 
@@ -262,26 +405,27 @@ fails loudly instead of loading or creating a healing shard.
 
 ## Public game builds
 
-Each game repository pins a known framework revision, verifies an exact ROM,
-and ships its own ROM-free release. These are experimental preservation and
-research previews, not finished commercial ports. Back up important saves and
-consult each project for its validated revision and current limitations.
+Each game repository pins a framework revision and verifies an exact ROM.
+Some projects publish downloads; others currently provide source. The
+framework is beta, while per-game maturity varies. This public list was
+checked on **21 October 2026**; each project's release notes remain the
+source for supported platforms, BIOS/ROM identities and testing limits.
 
 | Game | Repository | Highlights |
 |---|---|---|
 | *Dragon Ball Z: The Legacy of Goku* | [DragonBallZLegacyOfGokuRecomp](https://github.com/mstan/DragonBallZLegacyOfGokuRecomp) | Optional Adaptive Widescreen through 480×160. |
 | *Dragon Ball Z: The Legacy of Goku II* | [DragonBallZLegacyofGokuIIRecomp](https://github.com/mstan/DragonBallZLegacyofGokuIIRecomp) | Optional Adaptive Widescreen with widened field planes and actor visibility. |
 | *Dragon Ball Z: Buu's Fury* | [DragonBallZBuusFuryRecomp](https://github.com/mstan/DragonBallZBuusFuryRecomp) | Optional Adaptive Widescreen with authored field continuation. |
-| *Mario Kart: Super Circuit* | [MarioKartSuperCircuitRecomp](https://github.com/mstan/MarioKartSuperCircuitRecomp) | Optional Adaptive Widescreen and 60 FPS track-rendering mods. |
+| *Mario Kart: Super Circuit* | [MarioKartSuperCircuitRecomp](https://github.com/mstan/MarioKartSuperCircuitRecomp) | Adaptive Widescreen, optional 60 FPS track presentation, higher-resolution tracks and two-player cable netplay. |
 | *WarioWare: Twisted!* | [WarioWareTwistedRecomp](https://github.com/mstan/WarioWareTwistedRecomp) | Uses GBARecomp's controller and phone gyroscope support; Windows and experimental Android arm64 builds. |
 | *Super Mario Advance 2: Super Mario World* | [SuperMarioAdvance2Recomp](https://github.com/mstan/SuperMarioAdvance2Recomp) | Optional scene-aware Adaptive Widescreen. |
 | *Super Mario Advance 4: Super Mario Bros. 3* | [SuperMarioAdvance4Recomp](https://github.com/mstan/SuperMarioAdvance4Recomp) | Native gameplay, launcher, controllers, and save states. |
 | *Shrek Movie* (GBA Video) | [ShrekGBAVideoRecomp](https://github.com/mstan/ShrekGBAVideoRecomp) | Complete movie playback; 64 MiB Matrix Memory mapper. |
 | *Pokémon FireRed* / *Pokémon LeafGreen* | [FireRedLeafGreenRecomp](https://github.com/mstan/FireRedLeafGreenRecomp) | Two verified native targets in one repository. |
 | *Pokémon Ruby* / *Pokémon Sapphire* | [RubySapphireRecomp](https://github.com/mstan/RubySapphireRecomp) | Two native targets; Flash1M, RTC, and optional host-clock mod integration. |
-| *Pokémon Emerald* | [EmeraldRecomp](https://github.com/mstan/EmeraldRecomp) | Flash1M, RTC, native gameplay, and persistent coverage healing. |
+| *Pokémon Emerald* | [EmeraldRecomp](https://github.com/mstan/EmeraldRecomp) | Flash1M, RTC, native gameplay, cable netplay and initial Wireless Adapter/Union Room support; full wireless trade/battle remains unqualified. |
 | *The Legend of Zelda: The Minish Cap* | [MinishCapRecomp](https://github.com/mstan/MinishCapRecomp) | Original target; optional Adaptive Widescreen with room-aware margins. |
-| *Mega Man Zero* | [MegaManZeroRecomp](https://github.com/mstan/MegaManZeroRecomp) | Static-first gameplay and experimental fixed/adaptive extended views. |
+| *Mega Man Zero* | [MegaManZeroRecomp](https://github.com/mstan/MegaManZeroRecomp) | Static-first gameplay, saves and experimental fixed/adaptive expanded stage views up to 480×160. |
 
 Want to contribute to an existing title or bring up a new one? Start with
 [`PRINCIPLES.md`](PRINCIPLES.md), the architecture notes, and a nearby game
@@ -289,17 +433,17 @@ project with similar cartridge hardware.
 
 ## License
 
+For this project's code covered by the [PolyForm Noncommercial License](LICENSE),
+[PERMISSIONS.md](PERMISSIONS.md) grants standing permission for voluntary
+donations, sponsorships, and advertising revenue, including support for broader
+development initiatives. Payment must not buy access to the software, games
+built with it, or their updates, features, or game content, including early access.
+
+Matthew Stanley has authority from the relevant copyright holders to grant
+these permissions for the project's PolyForm-covered code. Third-party
+components and code explicitly licensed under other terms retain those terms.
+
 See [`LICENSE`](LICENSE). Nintendo GBA BIOS images, game ROMs, saves, and
 extracted game assets remain copyrighted by their respective owners and are
 not distributed by this project. Game screenshots and launcher cover art are
 used for identification and project documentation.
-
----
-
-<p align="center">
-  <sub><b>R.A.I.D. — Retro AI Development</b> · a Discord for AI-assisted retro reverse-engineering, decomp &amp; recomp</sub>
-</p>
-
-<p align="center">
-  <a href="https://discord.gg/Ad9BwSzctP"><img src=".github/raid-discord.png" alt="Join the Retro AI Development (R.A.I.D.) Discord" width="200"></a>
-</p>

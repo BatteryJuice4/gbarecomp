@@ -1,21 +1,37 @@
+#include <recomp_input.h>
 // host_window.cpp — SDL2-backed window. Stubs out when SDL2 isn't found.
 
 #include "host_window.h"
+#include "host_capture.h"
+#if defined(GBARECOMP_ENABLE_HQ2X)
+#include "hq2x_filter.h"
+#endif
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+#include "consoles/gba/gba_pad_binds.h"
+#endif
+#include <stdexcept>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "color_lut.h"
+#include "hd_gpu_renderer.h"
+#include "host_overlay.h"
 #include "presentation_layout.h"
+#include "presentation_settings.h"
+#include "touch_input.h"
 #if defined(GBARECOMP_RUNTIME_UI)
 #include "recomp_runtime_ui.h"
 #endif
@@ -23,6 +39,8 @@
 #if defined(GBARECOMP_HAVE_SDL2)
 
 #include <SDL.h>
+#include <retro_presentation/sdl2.h>
+#include "stereo_audio_stream.h"
 
 #if defined(GBARECOMP_RUNTIME_UI)
 #include "imgui.h"
@@ -40,6 +58,38 @@
 // crackle fixed on NES. IMPL is defined in exactly this one translation unit.
 #define RECOMP_AUDIO_DRC_IMPL
 #include "recomp_audio_drc.h"
+
+#if defined(__ANDROID__)
+#include <atomic>
+#include <jni.h>
+// Safe-area insets (display cutout + system bars) pushed from the Activity's
+// WindowInsets listener. The shared Android template declares the Java side
+// as org.gbarecomp.GbaNative.setSafeInsets(int left, int top, int right,
+// int bottom) in physical pixels.
+namespace {
+std::atomic<int> g_android_insets[4] = {0, 0, 0, 0};
+std::atomic<bool> g_android_insets_known{false};
+}  // namespace
+extern "C" JNIEXPORT void JNICALL
+Java_org_gbarecomp_GbaNative_setSafeInsets(JNIEnv*, jclass, jint left, jint top,
+                                           jint right, jint bottom) {
+    g_android_insets[0].store(left > 0 ? left : 0);
+    g_android_insets[1].store(top > 0 ? top : 0);
+    g_android_insets[2].store(right > 0 ? right : 0);
+    g_android_insets[3].store(bottom > 0 ? bottom : 0);
+    g_android_insets_known.store(true);
+}
+// Physical panel density (DisplayMetrics.xdpi/ydpi from getRealMetrics) for
+// millimetre-sized touch targets; SDL reports the user-scalable logical dpi.
+namespace {
+std::atomic<float> g_android_dpi[2] = {0.0f, 0.0f};
+}  // namespace
+extern "C" JNIEXPORT void JNICALL
+Java_org_gbarecomp_GbaNative_setDisplayDpi(JNIEnv*, jclass, jfloat xdpi, jfloat ydpi) {
+    g_android_dpi[0].store(xdpi);
+    g_android_dpi[1].store(ydpi);
+}
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -79,31 +129,26 @@ constexpr int assist_pad_axis(int code, bool positive) {
 
 bool assist_pad_down(SDL_GameController* controller, int binding) {
     if (!controller || !SDL_GameControllerGetAttached(controller)) return false;
+    ri_device sample{};
     if (binding > 0 && binding < 100) {
         const int code = binding - 1;
-        return code >= 0 && code < SDL_CONTROLLER_BUTTON_MAX &&
-               SDL_GameControllerGetButton(
-                   controller, static_cast<SDL_GameControllerButton>(code));
+        if (code >= SDL_CONTROLLER_BUTTON_MAX || code >= 32) return false;
+        if (SDL_GameControllerGetButton(controller, static_cast<SDL_GameControllerButton>(code)))
+            sample.buttons = 1u << code;
+    } else if (binding >= 100) {
+        const int axis = (binding - 100) / 2;
+        if (axis >= SDL_CONTROLLER_AXIS_MAX || axis >= RI_MAX_AXES) return false;
+        sample.axes[axis] = SDL_GameControllerGetAxis(controller, static_cast<SDL_GameControllerAxis>(axis));
     }
-    if (binding >= 100) {
-        const int encoded = binding - 100;
-        const int code = encoded / 2;
-        const bool positive = (encoded & 1) != 0;
-        if (code < 0 || code >= SDL_CONTROLLER_AXIS_MAX) return false;
-        const Sint16 value = SDL_GameControllerGetAxis(
-            controller, static_cast<SDL_GameControllerAxis>(code));
-        return positive ? value >= 16000 : value <= -16000;
-    }
-    return false;
+    return ri_binding_held(&sample, static_cast<uint32_t>(binding), 15999) != 0;
 }
 
 // ── MC-WS-002 present-cadence ring ───────────────────────────────────────
-// Always-on (Release too) ring recording EVERY SDL_RenderPresent from window
-// open: wall time blocked inside the call, entry-to-entry gap, and the DWM
-// composition refresh counter (cRefresh) at exit — the scanout-side ruler
-// that delivered-content framedumps cannot see. The ring records
-// unconditionally (~24 B/present); GBARECOMP_PRESENT_CADENCE=1 adds a
-// periodic stderr summary and a full CSV dump at close
+// Opt-in ring recording EVERY SDL_RenderPresent from window open: wall time
+// blocked inside the call, entry-to-entry gap, and the DWM composition refresh
+// counter (cRefresh) at exit -- the scanout-side ruler delivered-content
+// framedumps cannot see. GBARECOMP_PRESENT_CADENCE=1 enables the ring,
+// periodic stderr summaries, and a full CSV dump at close
 // (GBARECOMP_PRESENT_CADENCE_DUMP=path overrides ./_present_cadence.csv).
 // Interpretation (tools/analyze_present_cadence.py automates this):
 //   block_us ≈ 0 on every present → vsync is NOT blocking (tear-prone);
@@ -133,10 +178,11 @@ struct PresentCadence {
 #endif
 
     void init() {
-        ring.resize(kCadenceRingSize);
-        qpc_freq = SDL_GetPerformanceFrequency();
         const char* e = std::getenv("GBARECOMP_PRESENT_CADENCE");
         verbose = e && *e && *e != '0';
+        if (!verbose) return;
+        ring.resize(kCadenceRingSize);
+        qpc_freq = SDL_GetPerformanceFrequency();
         const char* d = std::getenv("GBARECOMP_PRESENT_CADENCE_DUMP");
         dump_path = (d && *d) ? d : "_present_cadence.csv";
 #if defined(_WIN32)
@@ -148,7 +194,9 @@ struct PresentCadence {
 #endif
     }
 
-    // Query the always-on DWM composition clock: refresh counter now, and
+    bool active() const { return verbose; }
+
+    // Query the DWM composition clock: refresh counter now, and
     // (optionally) the compositor's nominal refresh rate in Hz.
     uint64_t dwm_refresh_now(double* rate_hz) {
 #if defined(_WIN32)
@@ -176,6 +224,7 @@ struct PresentCadence {
     }
 
     void record(uint64_t qpc0, uint64_t qpc1, bool fullscreen) {
+        if (!verbose) return;
         PresentSample s;
         s.qpc = qpc0;
         s.block_us = to_us(qpc1 - qpc0);
@@ -295,45 +344,123 @@ void log_display_mode(SDL_Window* win, const char* tag) {
     }
 }
 
+// The open window that owns the platform vibrator (one per process).
+HostWindow* g_haptic_window = nullptr;
+// Settings-menu requests from game policies (any thread; consumed by pump).
+std::atomic<bool> g_settings_menu_requested{false};
+
 struct Backend {
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    Hq2xFilter hq2x;
+#endif
     SDL_Window*   window   = nullptr;
     SDL_Renderer* renderer = nullptr;
-    SDL_Texture*  texture  = nullptr;
-    SDL_Texture*  sharp_texture = nullptr;
-    int           sharp_texture_w = 0;
-    int           sharp_texture_h = 0;
-    bool          sharp_target_failed = false;
+    SDL_Texture*  texture  = nullptr; // borrowed from presentation
+    RpSdl2* presentation = nullptr;
+    std::unique_ptr<HdGpuRenderer> hd_gpu;
+    bool hd_gpu_checked = false;
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    std::shared_ptr<const gba::GbaNativeDrawFrame> native_frame;
+#endif
+    SDL_Texture* resident_frame = nullptr;
+    Uint32        texture_format = SDL_PIXELFORMAT_RGB24;
+    std::vector<uint32_t> packed_upload;
+    std::vector<uint8_t> presentation_upload;
     SDL_AudioDeviceID audio_dev = 0;
     SDL_GameController* controller = nullptr;
     SDL_JoystickID      controller_id = -1;
     bool                controller_gyro = false;
     SDL_Sensor*         device_gyro = nullptr;
     bool                device_gyro_motion_logged = false;
+    // One host finger. Exactly one owner: the virtual pad (buttons), the pad
+    // visibility toggle, or the TouchHub (routed to gestures / game policy).
     struct TouchPoint {
         SDL_FingerID id = 0;
-        float x = 0.0f;
+        float x = 0.0f;          // drawable pixels
         float y = 0.0f;
-        float start_x = 0.0f;
-        float start_y = 0.0f;
-        Uint32 started_at = 0;
         uint16_t buttons = 0;
         bool active = false;
-        bool long_press_candidate = false;
+        bool pad = false;
+        bool toggle = false;
+        bool toggle_dragging = false;  // the toggle is being repositioned
+        float start_x = 0.0f, start_y = 0.0f;
+        float grab_dx = 0.0f, grab_dy = 0.0f;  // toggle centre - finger
+        bool routed = false;
     };
     std::array<TouchPoint, 10> touches{};
+    // Virtual gamepad capability (Android by default; desktop via
+    // GBARECOMP_TOUCH_CONTROLS) and its player-controlled visibility.
     bool touch_controls = false;
+    bool pad_visible = false;
+    bool pad_choice_saved = false;
+    // Player-placed pad toggle: centre as a fraction of the safe area, so it
+    // keeps its place across rotation. Unset = bottom-right corner.
+    bool toggle_pos_saved = false;
+    float toggle_fx = 0.0f, toggle_fy = 0.0f;
+    std::string touch_config_dir;
+    // A game input policy consumes touches (RunOptions::input_frame).
+    bool touch_policy = false;
+    std::uint32_t touch_claims = 0;
+    // Enhanced (MP2K shadow) audio; saved = the player chose it in the menu.
+    bool audio_enhanced = false;
+    bool audio_enhanced_saved = false;
+    bool touch_emulation = false;   // desktop mouse -> touch
+    float px_per_mm = 96.0f / 25.4f;
+    float logical_px_per_mm = 96.0f / 25.4f;  // SDL-reported (logical) density
+    bool dpi_from_env = false;                 // GBARECOMP_TOUCH_DPI override
+    TouchFrameInfo::Insets safe_insets{};
+    std::uint32_t margin_left = 0, margin_right = 0;
+    std::uint32_t margin_top = 0, margin_bottom = 0;
+    // Presentation used by the most recent present(); touch mapping follows it.
+    int last_drawable_w = 0;
+    int last_drawable_h = 0;
+    PresentationLayout last_layout{};
+    void (*host_overlay)(HostOverlay*) = nullptr;
+    bool anchor_top = false;         // portrait: image at the top edge
+    bool black_bars = false;
+    bool insets_from_env = false;    // GBARECOMP_SAFE_INSETS overrides platform
+    // Mobile lifecycle / haptics.
+    bool backgrounded = false;
+    SDL_Haptic* haptic = nullptr;
+    bool haptic_tried = false;
     // Callback-driven clock-domain bridge (replaces SDL queue push).
     rab_bridge    bridge{};
     bool          bridge_ready = false;
     SDL_mutex*    audio_mtx = nullptr;
-    // Diagnostic/direct path: let SDL own format conversion and queue the
-    // engine's verified 65536 Hz mono stream without passing it through RAB.
+    // Diagnostic queued path: persistent SDL conversion at each true source rate.
     bool          audio_direct = false;
     bool          audio_direct_started = false;
     int           audio_direct_rate = 65536;
+    StereoAudioStream audio_direct_stream;
+    std::vector<int16_t> audio_direct_pcm;
+    std::vector<int16_t> mono_stereo_pcm;
     uint64_t      audio_direct_pushes = 0;
     uint64_t      audio_direct_samples = 0;
+    double        audio_direct_seconds = 0;
     uint64_t      audio_direct_underruns = 0;
+    // Session health: one clock read per present, summarised in the log when
+    // the app goes to the background (it may be killed there) and on close.
+    uint64_t      health_frames = 0;
+    uint64_t      health_late = 0;      // present gap > 25 ms: a frame missed
+    uint64_t      health_hitches = 0;   // present gap > 100 ms: a visible stall
+    uint64_t      health_max_gap_us = 0;
+    Uint64        health_prev_present = 0;
+    Uint64        health_first_present = 0;
+    unsigned      health_hitch_lines = 0;  // capped, see note_present_for_health
+    // The latest present gap, counted at the next present. Android delays
+    // the last present before the app leaves the foreground (about 525 ms
+    // on the RG556 when Home is pressed); that gap is the system's
+    // transition, so it is dropped when the session is suspended or ends.
+    uint64_t      health_pending_gap_us = 0;
+    uint64_t      health_pending_frame = 0;
+    Uint64        health_pending_at = 0;
+    // Audio bridge counters (output frames played dry, source frames dropped
+    // on overflow), accumulated only across steady play: the bridge also runs
+    // dry at start-up and while a state is written before the background.
+    uint64_t      health_seen_underrun = 0;
+    uint64_t      health_seen_overflow = 0;
+    uint64_t      health_play_underrun = 0;
+    uint64_t      health_play_overflow = 0;
     uint64_t      audio_direct_probe_samples = 0;
     uint64_t      audio_direct_probe_nonzero = 0;
     long double   audio_direct_probe_square_sum = 0.0;
@@ -349,10 +476,19 @@ struct Backend {
     RecompRuntimeUi* runtime_ui = nullptr;
     ImGuiContext* runtime_imgui_context = nullptr;
     bool runtime_imgui_ready = false;
-    // A stationary long press opens the runtime menu. Its eventual FINGERUP
-    // must not become a click on whichever menu row appeared under the finger.
+    // A touch gesture (unclaimed long press, three-finger tap, Back) can open
+    // the runtime menu. Its eventual FINGERUP must not become a click on
+    // whichever menu row appeared under the finger.
     int runtime_ui_suppressed_touch_releases = 0;
     Uint32 runtime_ui_suppress_touch_until = 0;
+    // The menu from a controller: the held direction (a RecompRuntimeUiInput,
+    // or -1) repeats like a held key; the left stick reads as the D-pad; and
+    // the Select+Start chord that opened it stays hidden from the game until
+    // both are released.
+    int runtime_ui_dir = -1;
+    Uint32 runtime_ui_dir_since = 0, runtime_ui_dir_last = 0;
+    int runtime_ui_stick_x = 0, runtime_ui_stick_y = 0;
+    bool runtime_ui_chord_held = false;
 #endif
     int base_w = 240;   // logical surface width  (240 faithful, wider if expanded)
     int base_h = 160;   // logical surface height (160; vertical expansion deferred)
@@ -360,12 +496,24 @@ struct Backend {
     bool resize_driven_view = false;
     bool freely_resizable_window = false;
     bool linear_filter = false;
+    bool integer_scale = false;
+    bool scanlines = false;
+    int scanline_strength = 35;
+    std::string launcher_config_path;
     bool sharp_filter = false;
 
     // ---- rebindable input (see HostWindow::load_input_config) --------------
     // GBA KEYINPUT bit (0..9) per bound SDL scancode; seeded from the
     // built-in defaults, overridden by keybinds.ini [player1].
     SDL_Scancode bind_sc[10] = {};      // indexed by GBA KEYINPUT bit
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+    std::string input_config_dir;
+    std::string preferred_pad_guid;
+    int pad_buttons[20] = {};
+    int pad_axes[20] = {};
+    int pad_axis_dirs[20] = {};
+    int pad_deadzone = 6553;
+#endif
     HotkeyBind   hotkeys[HK_COUNT];     // [KeyMap] bindings
     SDL_Scancode assist_key[2] = {
         SDL_SCANCODE_1, SDL_SCANCODE_2
@@ -382,72 +530,15 @@ struct Backend {
     int          fullscreen = 0;        // 0 windowed, 1 borderless, 2 exclusive
     int          volume = 100;          // 0..100 gain on pushed samples
     std::vector<int16_t> volume_buf;    // scratch for gain != 100
-    // FPS readout (DisplayPerf hotkey): presents/sec in the title bar.
+    // FPS readout (DisplayPerf hotkey): presents/sec in the title bar and on screen.
     bool         fps_readout = false;
+    double       fps_value = 0.0;   // last readout, also drawn on screen
     std::string  title;                 // base window title (readout restores it)
     Uint32       fps_window_start = 0;
     int          fps_presents = 0;
-    // MC-WS-002: always-on per-present timing/scanout ring (see above).
+    // MC-WS-002: opt-in per-present timing/scanout ring (see above).
     PresentCadence cadence;
 };
-
-void destroy_sharp_texture(Backend* b) {
-    if (!b) return;
-    if (b->sharp_texture) SDL_DestroyTexture(b->sharp_texture);
-    b->sharp_texture = nullptr;
-    b->sharp_texture_w = 0;
-    b->sharp_texture_h = 0;
-}
-
-bool ensure_sharp_texture(Backend* b, int factor) {
-    if (!b || !b->renderer || factor < 2) return false;
-    const int width = b->base_w * factor;
-    const int height = b->base_h * factor;
-    if (b->sharp_texture &&
-        b->sharp_texture_w == width &&
-        b->sharp_texture_h == height) {
-        return true;
-    }
-
-    SDL_RendererInfo info{};
-    if (SDL_GetRendererInfo(b->renderer, &info) == 0 &&
-        ((info.max_texture_width > 0 && width > info.max_texture_width) ||
-         (info.max_texture_height > 0 && height > info.max_texture_height))) {
-        if (!b->sharp_target_failed) {
-            std::fprintf(stderr,
-                         "host_window: sharp scaler target %dx%d exceeds "
-                         "renderer limit %dx%d; using nearest fallback\n",
-                         width, height, info.max_texture_width,
-                         info.max_texture_height);
-            b->sharp_target_failed = true;
-        }
-        destroy_sharp_texture(b);
-        return false;
-    }
-
-    destroy_sharp_texture(b);
-    b->sharp_texture = SDL_CreateTexture(
-        b->renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
-        width, height);
-    if (!b->sharp_texture) {
-        if (!b->sharp_target_failed) {
-            std::fprintf(stderr,
-                         "host_window: sharp scaler target creation failed: "
-                         "%s; using nearest fallback\n",
-                         SDL_GetError());
-            b->sharp_target_failed = true;
-        }
-        return false;
-    }
-    b->sharp_texture_w = width;
-    b->sharp_texture_h = height;
-    b->sharp_target_failed = false;
-    SDL_SetTextureBlendMode(b->sharp_texture, SDL_BLENDMODE_NONE);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(b->sharp_texture, SDL_ScaleModeLinear);
-#endif
-    return true;
-}
 
 void close_game_controller(Backend* b) {
     if (!b || !b->controller) return;
@@ -462,6 +553,29 @@ void close_game_controller(Backend* b) {
     b->controller_gyro = false;
 }
 
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+void load_controller_bindings(Backend* b) {
+    std::string directory=b->input_config_dir;
+    if(directory.empty()) {char* base=SDL_GetBasePath();if(base){directory=base;SDL_free(base);}}
+    const std::string path=directory+"/input.ini";
+    char guid[40]={};
+    if(b->controller) SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(
+        SDL_GameControllerGetJoystick(b->controller)),guid,sizeof(guid));
+    rui_pad_binds_init(&kRuiGbaPadSpec,path.c_str());
+    b->pad_deadzone=std::max(1,rui_pad_binds_deadzone(&kRuiGbaPadSpec,path.c_str(),guid)*32767/100);
+    for(int i=0;i<kRuiGbaPadSpec.count && i<20;++i) {
+        char source[48];rui_pad_binds_label(&kRuiGbaPadSpec,path.c_str(),guid,i,source,sizeof(source));
+        b->pad_buttons[i]=(int)SDL_GameControllerGetButtonFromString(source);
+        b->pad_axes[i]=-1;b->pad_axis_dirs[i]=0;
+        const size_t size=std::strlen(source);
+        if(size && (source[size-1]=='+' || source[size-1]=='-')) {
+            b->pad_axis_dirs[i]=source[size-1]=='+'?1:-1;source[size-1]=0;
+            b->pad_axes[i]=(int)SDL_GameControllerGetAxisFromString(source);
+        }
+    }
+}
+#endif
+
 bool open_game_controller(Backend* b, int device_index) {
     if (!b || b->controller || device_index < 0 ||
         !SDL_IsGameController(device_index))
@@ -469,9 +583,19 @@ bool open_game_controller(Backend* b, int device_index) {
 
     SDL_GameController* controller = SDL_GameControllerOpen(device_index);
     if (!controller) return false;
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+    if(!b->preferred_pad_guid.empty()) {
+        char guid[40];SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(
+            SDL_GameControllerGetJoystick(controller)),guid,sizeof(guid));
+        if(b->preferred_pad_guid!=guid) {SDL_GameControllerClose(controller);return false;}
+    }
+#endif
     b->controller = controller;
     SDL_Joystick* joystick = SDL_GameControllerGetJoystick(controller);
     b->controller_id = joystick ? SDL_JoystickInstanceID(joystick) : -1;
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+    load_controller_bindings(b);
+#endif
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) &&
         SDL_GameControllerSetSensorEnabled(
@@ -513,54 +637,174 @@ void open_device_gyro(Backend* b) {
 #endif
 }
 
-// Normalized landscape touch layout. It deliberately leaves the center of the
-// screen empty so a stationary long press there can open runtime settings.
-uint16_t touch_buttons_at(float x, float y) {
-    auto in_circle = [x, y](float cx, float cy, float r) {
-        const float dx = x - cx;
-        const float dy = y - cy;
-        return dx * dx + dy * dy <= r * r;
-    };
+// ── Virtual gamepad ───────────────────────────────────────────────────────
+// Physical-size layout (millimetres via display density) derived from the
+// live presentation: controls sit in the letter/pillar-box bands when those
+// are large enough, and overlay the screen edges otherwise. Landscape and
+// portrait therefore both work, including live rotation.
+struct PadCircle { float x = 0, y = 0, r = 0; };
+struct PadRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py, float pad = 0.0f) const {
+        return px >= x - pad && py >= y - pad &&
+               px <= x + w + pad && py <= y + h + pad;
+    }
+};
+struct PadLayout {
+    PadCircle dpad;       // r = arm length (centre to tip)
+    float dpad_thick = 0;
+    PadCircle a, b;
+    PadRect l, r, select, start;
+    PadRect toggle;
+    PadRect menu;
+};
 
+PadLayout compute_pad_layout(const Backend* b) {
+    PadLayout p;
+    const float dw = static_cast<float>(b->last_drawable_w);
+    const float dh = static_cast<float>(b->last_drawable_h);
+    const float mm = std::max(1.0f, b->px_per_mm);
+    const auto& in = b->safe_insets;
+    const PresentationLayout& g = b->last_layout;
+
+    const float left = static_cast<float>(in.left);
+    const float right = dw - static_cast<float>(in.right);
+    const float top = static_cast<float>(in.top);
+    const float bottom = dh - static_cast<float>(in.bottom);
+
+    // Design sizes (mm). The D-pad and the A/B cluster must never touch: when
+    // the safe width cannot hold both plus a clear gap, every control scales
+    // down together (never below 65%) instead of overlapping.
+    constexpr float kMargin = 4.0f, kArm = 11.5f, kThick = 9.0f, kButtonR = 6.5f;
+    constexpr float kGap = 5.0f;                    // D-pad <-> B clearance
+    constexpr float kClusterDx = 2.3f;              // A-B centre distance / r
+    const float cluster_w = (kClusterDx + 2.0f) * kButtonR;
+    const float need_w = kMargin + 2.0f * kArm + kGap + cluster_w + kMargin;
+    const float avail_w = (right - left) / mm;
+    // Portrait: when there is a usable band under the game image (native 3:2
+    // scenes), shrink to fit it rather than overlaying the image.
+    constexpr float kBandNeed = 50.0f;              // mm at full size
+    const float band_avail = (bottom - static_cast<float>(g.y + g.height)) / mm;
+    float s = 1.0f;
+    if (dw < dh) {
+        s = std::clamp(avail_w / need_w, 0.65f, 1.0f);
+        if (band_avail >= kBandNeed * 0.65f) s = std::min(s, band_avail / kBandNeed);
+    }
+    const float margin = kMargin * s * mm;
+    const float arm = kArm * s * mm;
+    const float button_r = kButtonR * s * mm;
+    const float shoulder_w = 18.0f * s * mm, shoulder_h = 7.5f * s * mm;
+    const float pill_w = 11.0f * s * mm, pill_h = 4.5f * s * mm;
+    p.dpad_thick = kThick * s * mm;
+    p.dpad.r = arm;
+    p.a.r = p.b.r = button_r;
+
+    if (dw >= dh) {
+        // Landscape: prefer the pillar-box rails beside the game image.
+        const float rail_l = std::max(0.0f, static_cast<float>(g.x) - left);
+        const float rail_r = std::max(0.0f, right - static_cast<float>(g.x + g.width));
+        const float lx = rail_l >= 2.0f * (arm + margin)
+            ? left + rail_l * 0.5f : left + margin + arm;
+        const float half_cluster = cluster_w * 0.5f * mm;
+        const float rx = rail_r >= 2.0f * (half_cluster + margin)
+            ? right - rail_r * 0.5f : right - margin - half_cluster;
+        const float cy = bottom - margin - arm - 6.0f * mm;
+        p.dpad.x = lx;
+        p.dpad.y = cy;
+        p.a.x = rx + button_r * kClusterDx * 0.5f;
+        p.a.y = cy - button_r * 0.9f;
+        p.b.x = rx - button_r * kClusterDx * 0.5f;
+        p.b.y = cy + button_r * 0.9f;
+        p.l = {left + margin, top + margin, shoulder_w, shoulder_h};
+        p.r = {right - margin - shoulder_w, top + margin, shoulder_w, shoulder_h};
+        const float mid = (left + right) * 0.5f;
+        p.select = {mid - pill_w - 3.0f * mm, bottom - margin - pill_h, pill_w, pill_h};
+        p.start = {mid + 3.0f * mm, bottom - margin - pill_h, pill_w, pill_h};
+    } else {
+        // Portrait: a control band at the bottom (the space under the game
+        // image when it is tall enough, else overlaid on the image).
+        const float band_need = kBandNeed * s * mm;
+        float band_top = static_cast<float>(g.y + g.height);
+        if (bottom - band_top < band_need) band_top = bottom - band_need;
+        const float pills_y = bottom - margin * 0.75f - pill_h;
+        // Shoulders on the band's top edge, D-pad and A/B between them and
+        // the Start/Select pills.
+        p.l = {left + margin, band_top, shoulder_w, shoulder_h};
+        p.r = {right - margin - shoulder_w, band_top, shoulder_w, shoulder_h};
+        const float cy = (band_top + shoulder_h + pills_y) * 0.5f;
+        p.dpad.x = left + margin + arm;
+        p.dpad.y = cy;
+        p.a.x = right - margin - button_r;
+        p.a.y = cy - button_r * 0.9f;
+        p.b.x = p.a.x - button_r * kClusterDx;
+        p.b.y = cy + button_r * 0.9f;
+        const float mid = (left + right) * 0.5f;
+        p.select = {mid - pill_w - 3.0f * mm, pills_y, pill_w, pill_h};
+        p.start = {mid + 3.0f * mm, pills_y, pill_w, pill_h};
+    }    const float tw = 8.0f * mm, th = tw * 0.72f, edge = 3.0f * mm;
+    float cx = right - edge - tw * 0.5f;
+    float cy = bottom - edge - th * 0.5f;
+    if (b->toggle_pos_saved) {
+        cx = left + b->toggle_fx * (right - left);
+        cy = top + b->toggle_fy * (bottom - top);
+    }
+    cx = std::clamp(cx, left + tw * 0.5f, std::max(left + tw * 0.5f, right - tw * 0.5f));
+    cy = std::clamp(cy, top + th * 0.5f, std::max(top + th * 0.5f, bottom - th * 0.5f));
+    p.toggle = {cx - tw * 0.5f, cy - th * 0.5f, tw, th};
+    // Keep Settings reachable when every game button is hidden. Its host
+    // control stays between the shoulders, inside the same safe-area bounds.
+    p.menu = {(left + right) * 0.5f - 7.5f * mm, top + margin,
+              15.0f * mm, shoulder_h};
+    return p;
+}
+
+uint16_t pad_buttons_at(const PadLayout& p, float x, float y, float mm) {
     uint16_t buttons = 0;
-#if defined(__ANDROID__)
-    if (x < 0.27f && y > 0.39f) {
-        const float dx = x - 0.12f;
-        const float dy = y - 0.69f;
+    const float dx = x - p.dpad.x;
+    const float dy = y - p.dpad.y;
+    const float reach = p.dpad.r * 1.35f;
+    if (std::abs(dx) <= reach && std::abs(dy) <= reach) {
+        const float dead = p.dpad.r * 0.18f;
         if (std::abs(dx) > std::abs(dy)) {
-            if (dx > 0.028f) buttons |= 1u << 4;  // Right
-            if (dx < -0.028f) buttons |= 1u << 5; // Left
+            if (dx > dead) buttons |= 1u << 4;   // Right
+            if (dx < -dead) buttons |= 1u << 5;  // Left
         } else {
-            if (dy < -0.028f) buttons |= 1u << 6; // Up
-            if (dy > 0.028f) buttons |= 1u << 7;  // Down
+            if (dy < -dead) buttons |= 1u << 6;  // Up
+            if (dy > dead) buttons |= 1u << 7;   // Down
         }
     }
-    if (in_circle(0.90f, 0.62f, 0.085f)) buttons |= 1u << 0; // A
-    if (in_circle(0.83f, 0.78f, 0.085f)) buttons |= 1u << 1; // B
-    if (x >= 0.39f && x <= 0.48f && y >= 0.88f) buttons |= 1u << 2; // Select
-    if (x >= 0.52f && x <= 0.61f && y >= 0.88f) buttons |= 1u << 3; // Start
-    if (x <= 0.22f && y <= 0.17f) buttons |= 1u << 9; // L
-    if (x >= 0.78f && y <= 0.17f) buttons |= 1u << 8; // R
-#else
-    if (x < 0.31f && y > 0.37f) {
-        const float dx = x - 0.17f;
-        const float dy = y - 0.70f;
-        if (std::abs(dx) > std::abs(dy)) {
-            if (dx > 0.035f) buttons |= 1u << 4;  // Right
-            if (dx < -0.035f) buttons |= 1u << 5; // Left
-        } else {
-            if (dy < -0.035f) buttons |= 1u << 6; // Up
-            if (dy > 0.035f) buttons |= 1u << 7;  // Down
-        }
-    }
-    if (in_circle(0.87f, 0.62f, 0.095f)) buttons |= 1u << 0; // A
-    if (in_circle(0.74f, 0.76f, 0.095f)) buttons |= 1u << 1; // B
-    if (x >= 0.39f && x <= 0.48f && y >= 0.84f) buttons |= 1u << 2; // Select
-    if (x >= 0.52f && x <= 0.61f && y >= 0.84f) buttons |= 1u << 3; // Start
-    if (x <= 0.24f && y <= 0.16f) buttons |= 1u << 9; // L
-    if (x >= 0.76f && y <= 0.16f) buttons |= 1u << 8; // R
-#endif
+    auto in_circle = [x, y](const PadCircle& c, float scale) {
+        const float ex = x - c.x, ey = y - c.y;
+        const float r = c.r * scale;
+        return ex * ex + ey * ey <= r * r;
+    };
+    if (in_circle(p.a, 1.3f)) buttons |= 1u << 0;
+    if (in_circle(p.b, 1.3f)) buttons |= 1u << 1;
+    const float pad = 2.0f * mm;
+    if (p.select.contains(x, y, pad)) buttons |= 1u << 2;
+    if (p.start.contains(x, y, pad)) buttons |= 1u << 3;
+    if (p.r.contains(x, y, pad)) buttons |= 1u << 8;
+    if (p.l.contains(x, y, pad)) buttons |= 1u << 9;
     return buttons;
+}
+
+bool touch_input_enabled(const Backend* b) {
+    return b && (b->touch_controls || b->touch_policy || b->touch_emulation);
+}
+
+bool pad_toggle_available(const Backend* b) {
+    // The toggle is offered only when something other than the pad can drive
+    // the game; a pad-only title must never be left without controls.
+    return b && b->touch_policy && (b->touch_controls || b->touch_emulation);
+}
+
+bool menu_button_available(const Backend* b) {
+#if defined(GBARECOMP_RUNTIME_UI)
+    return b && b->touch_controls && b->runtime_ui;
+#else
+    (void)b;
+    return false;
+#endif
 }
 
 Backend::TouchPoint* find_touch(Backend* b, SDL_FingerID id) {
@@ -588,7 +832,7 @@ uint16_t active_touch_buttons(const Backend* b) {
     uint16_t buttons = 0;
     if (!b) return buttons;
     for (const auto& touch : b->touches)
-        if (touch.active) buttons |= touch.buttons;
+        if (touch.active && touch.pad) buttons |= touch.buttons;
     return buttons;
 }
 
@@ -597,131 +841,376 @@ void clear_touches(Backend* b) {
     for (auto& touch : b->touches) touch = {};
 }
 
-void fill_circle(SDL_Renderer* renderer, int cx, int cy, int radius) {
-    for (int y = -radius; y <= radius; ++y) {
-        const int half = static_cast<int>(
-            std::sqrt(static_cast<float>(radius * radius - y * y)));
-        SDL_RenderDrawLine(renderer, cx - half, cy + y, cx + half, cy + y);
+// ── Host overlay implementations ─────────────────────────────────────────
+class OverlayBase : public HostOverlay {
+public:
+    OverlayBase(const Backend* b, std::uint32_t now) : b_(b), now_(now) {}
+    int drawable_width() const override { return b_->last_drawable_w; }
+    int drawable_height() const override { return b_->last_drawable_h; }
+    PresentationLayout game_rect() const override { return b_->last_layout; }
+    int view_width() const override { return b_->base_w; }
+    int view_height() const override { return b_->base_h; }
+    float drawable_px_per_mm() const override { return b_->px_per_mm; }
+    Insets safe_insets() const override {
+        return {b_->safe_insets.left, b_->safe_insets.top,
+                b_->safe_insets.right, b_->safe_insets.bottom};
+    }
+    std::uint32_t host_ms() const override { return now_; }
+    void to_drawable(float x, float y, OverlaySpace space, float* dx,
+                     float* dy) const override {
+        if (space == OverlaySpace::Drawable) {
+            *dx = x;
+            *dy = y;
+            return;
+        }
+        logical_point_to_presentation(b_->last_layout, b_->base_w, b_->base_h,
+                                      x, y, dx, dy);
+    }
+
+protected:
+    float scale(OverlaySpace space) const {
+        if (space == OverlaySpace::Drawable || b_->base_w <= 0) return 1.0f;
+        return static_cast<float>(b_->last_layout.width) /
+               static_cast<float>(b_->base_w);
+    }
+    const Backend* b_;
+    std::uint32_t now_;
+};
+
+constexpr float kTau = 6.28318530718f;
+
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+// SDL_Renderer fallback (no runtime UI font stack): geometry via triangles.
+class SdlOverlay final : public OverlayBase {
+public:
+    SdlOverlay(const Backend* b, SDL_Renderer* r, std::uint32_t now)
+        : OverlayBase(b, now), r_(r) {}
+
+    void line(float x0, float y0, float x1, float y1, float thickness,
+              OverlayColor c, OverlaySpace s) override {
+        float ax, ay, bx, by;
+        to_drawable(x0, y0, s, &ax, &ay);
+        to_drawable(x1, y1, s, &bx, &by);
+        quad_line(ax, ay, bx, by, std::max(1.0f, thickness * scale(s)), c);
+    }
+    void polyline(const OverlayPoint* pts, std::size_t n, float thickness,
+                  OverlayColor c, OverlaySpace s) override {
+        for (std::size_t i = 1; i < n; ++i)
+            line(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, thickness, c, s);
+        for (std::size_t i = 1; i + 1 < n; ++i)
+            fill_circle(pts[i].x, pts[i].y, thickness * 0.5f, c, s);
+    }
+    void fill_rect(float x, float y, float w, float h, float /*rounding*/,
+                   OverlayColor c, OverlaySpace s) override {
+        float ax, ay;
+        to_drawable(x, y, s, &ax, &ay);
+        const float k = scale(s);
+        SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
+        const SDL_FRect rect{ax, ay, w * k, h * k};
+        SDL_RenderFillRectF(r_, &rect);
+    }
+    void stroke_rect(float x, float y, float w, float h, float /*rounding*/,
+                     float thickness, OverlayColor c, OverlaySpace s) override {
+        line(x, y, x + w, y, thickness, c, s);
+        line(x + w, y, x + w, y + h, thickness, c, s);
+        line(x + w, y + h, x, y + h, thickness, c, s);
+        line(x, y + h, x, y, thickness, c, s);
+    }
+    void fill_circle(float cx, float cy, float radius, OverlayColor c,
+                     OverlaySpace s) override {
+        float x, y;
+        to_drawable(cx, cy, s, &x, &y);
+        const float rr = radius * scale(s);
+        const int segments = std::clamp(static_cast<int>(rr * 0.8f), 12, 64);
+        std::vector<SDL_Vertex> v;
+        v.reserve(static_cast<std::size_t>(segments) * 3);
+        const SDL_Color col{c.r, c.g, c.b, c.a};
+        for (int i = 0; i < segments; ++i) {
+            const float a0 = kTau * i / segments, a1 = kTau * (i + 1) / segments;
+            v.push_back({{x, y}, col, {0, 0}});
+            v.push_back({{x + rr * std::cos(a0), y + rr * std::sin(a0)}, col, {0, 0}});
+            v.push_back({{x + rr * std::cos(a1), y + rr * std::sin(a1)}, col, {0, 0}});
+        }
+        SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+        SDL_RenderGeometry(r_, nullptr, v.data(), static_cast<int>(v.size()), nullptr, 0);
+    }
+    void stroke_circle(float cx, float cy, float radius, float thickness,
+                       OverlayColor c, OverlaySpace s) override {
+        arc(cx, cy, radius, thickness, 0.0f, 1.0f, c, s);
+    }
+    void arc(float cx, float cy, float radius, float thickness, float t0,
+             float t1, OverlayColor c, OverlaySpace s) override {
+        float x, y;
+        to_drawable(cx, cy, s, &x, &y);
+        const float rr = radius * scale(s);
+        const float th = std::max(1.0f, thickness * scale(s));
+        const int segments = std::clamp(static_cast<int>(rr * (t1 - t0)), 8, 96);
+        float px = 0, py = 0;
+        for (int i = 0; i <= segments; ++i) {
+            const float a = -kTau / 4.0f + kTau * (t0 + (t1 - t0) * i / segments);
+            const float qx = x + rr * std::cos(a), qy = y + rr * std::sin(a);
+            if (i) quad_line(px, py, qx, qy, th, c);
+            px = qx;
+            py = qy;
+        }
+    }
+    bool text_supported() const override { return false; }
+    void text(float, float, float, OverlayColor, const char*, OverlayAlign,
+              OverlaySpace) override {}
+    float text_width(const char*, float, OverlaySpace) const override { return 0.0f; }
+
+private:
+    void quad_line(float ax, float ay, float bx, float by, float th, OverlayColor c) {
+        const float dx = bx - ax, dy = by - ay;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len <= 0.0f) return;
+        const float nx = -dy / len * th * 0.5f, ny = dx / len * th * 0.5f;
+        const SDL_Color col{c.r, c.g, c.b, c.a};
+        const SDL_Vertex v[4] = {
+            {{ax + nx, ay + ny}, col, {0, 0}}, {{bx + nx, by + ny}, col, {0, 0}},
+            {{bx - nx, by - ny}, col, {0, 0}}, {{ax - nx, ay - ny}, col, {0, 0}}};
+        const int idx[6] = {0, 1, 2, 0, 2, 3};
+        SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+        SDL_RenderGeometry(r_, nullptr, v, 4, idx, 6);
+    }
+    SDL_Renderer* r_;
+};
+#endif
+
+#if defined(GBARECOMP_RUNTIME_UI)
+class ImGuiOverlay final : public OverlayBase {
+public:
+    ImGuiOverlay(const Backend* b, ImDrawList* dl, std::uint32_t now)
+        : OverlayBase(b, now), dl_(dl) {}
+
+    static ImU32 col(OverlayColor c) { return IM_COL32(c.r, c.g, c.b, c.a); }
+    ImVec2 pt(float x, float y, OverlaySpace s) const {
+        float dx, dy;
+        to_drawable(x, y, s, &dx, &dy);
+        return ImVec2(dx, dy);
+    }
+
+    void line(float x0, float y0, float x1, float y1, float thickness,
+              OverlayColor c, OverlaySpace s) override {
+        dl_->AddLine(pt(x0, y0, s), pt(x1, y1, s), col(c),
+                     std::max(1.0f, thickness * scale(s)));
+    }
+    void polyline(const OverlayPoint* pts, std::size_t n, float thickness,
+                  OverlayColor c, OverlaySpace s) override {
+        if (n < 2) return;
+        std::vector<ImVec2> v;
+        v.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) v.push_back(pt(pts[i].x, pts[i].y, s));
+        dl_->AddPolyline(v.data(), static_cast<int>(v.size()), col(c), ImDrawFlags_None,
+                         std::max(1.0f, thickness * scale(s)));
+    }
+    void fill_rect(float x, float y, float w, float h, float rounding,
+                   OverlayColor c, OverlaySpace s) override {
+        const float k = scale(s);
+        const ImVec2 a = pt(x, y, s);
+        dl_->AddRectFilled(a, ImVec2(a.x + w * k, a.y + h * k), col(c), rounding * k);
+    }
+    void stroke_rect(float x, float y, float w, float h, float rounding,
+                     float thickness, OverlayColor c, OverlaySpace s) override {
+        const float k = scale(s);
+        const ImVec2 a = pt(x, y, s);
+        dl_->AddRect(a, ImVec2(a.x + w * k, a.y + h * k), col(c), rounding * k,
+                     ImDrawFlags_None, std::max(1.0f, thickness * k));
+    }
+    void fill_circle(float cx, float cy, float radius, OverlayColor c,
+                     OverlaySpace s) override {
+        dl_->AddCircleFilled(pt(cx, cy, s), radius * scale(s), col(c));
+    }
+    void stroke_circle(float cx, float cy, float radius, float thickness,
+                       OverlayColor c, OverlaySpace s) override {
+        dl_->AddCircle(pt(cx, cy, s), radius * scale(s), col(c), 0,
+                       std::max(1.0f, thickness * scale(s)));
+    }
+    void arc(float cx, float cy, float radius, float thickness, float t0,
+             float t1, OverlayColor c, OverlaySpace s) override {
+        const float a0 = -kTau / 4.0f + kTau * t0;
+        const float a1 = -kTau / 4.0f + kTau * t1;
+        dl_->PathClear();
+        dl_->PathArcTo(pt(cx, cy, s), radius * scale(s), a0, a1);
+        dl_->PathStroke(col(c), ImDrawFlags_None, std::max(1.0f, thickness * scale(s)));
+    }
+    bool text_supported() const override { return true; }
+    void text(float x, float y, float size, OverlayColor c, const char* utf8,
+              OverlayAlign align, OverlaySpace s) override {
+        if (!utf8 || !*utf8) return;
+        const float px = size * scale(s);
+        ImFont* font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(px, FLT_MAX, 0.0f, utf8);
+        ImVec2 p = pt(x, y, s);
+        if (align == OverlayAlign::Center) p.x -= extent.x * 0.5f;
+        else if (align == OverlayAlign::Right) p.x -= extent.x;
+        dl_->AddText(font, px, p, col(c), utf8);
+    }
+    float text_width(const char* utf8, float size, OverlaySpace s) const override {
+        if (!utf8 || !*utf8) return 0.0f;
+        const float px = size * scale(s);
+        return ImGui::GetFont()->CalcTextSizeA(px, FLT_MAX, 0.0f, utf8).x /
+               std::max(0.0001f, scale(s));
+    }
+
+private:
+    ImDrawList* dl_;
+};
+#endif
+
+void draw_touch_pad(Backend* b, HostOverlay& ov) {
+    if (!b->pad_visible || !b->touch_controls) return;
+    const PadLayout p = compute_pad_layout(b);
+    const uint16_t held = active_touch_buttons(b);
+    const auto S = OverlaySpace::Drawable;
+    const float mm = b->px_per_mm;
+    // Every control: a dark translucent backing (legible over any scenery),
+    // a bright outline, and a solid gold fill while pressed.
+    const OverlayColor backing{12, 16, 28, 150};
+    const OverlayColor outline{240, 244, 252, 210};
+    const OverlayColor pressed{255, 214, 74, 230};
+    const OverlayColor label{255, 255, 255, 235};
+    const float line = std::max(2.0f, 0.45f * mm);
+    auto on = [held](int bit) { return (held & (1u << bit)) != 0; };
+
+    // D-pad cross: backing + outline per arm, pressed arm highlighted.
+    const float arm = p.dpad.r, t = p.dpad_thick, cx = p.dpad.x, cy = p.dpad.y;
+    ov.fill_rect(cx - t * 0.5f, cy - arm, t, arm * 2.0f, t * 0.2f, backing, S);
+    ov.fill_rect(cx - arm, cy - t * 0.5f, arm * 2.0f, t, t * 0.2f, backing, S);
+    const float half = arm - t * 0.5f;
+    struct Arm { int bit; float x, y, w, h; };
+    const Arm arms[4] = {{6, cx - t * 0.5f, cy - arm, t, half},        // Up
+                         {7, cx - t * 0.5f, cy + t * 0.5f, t, half},   // Down
+                         {5, cx - arm, cy - t * 0.5f, half, t},        // Left
+                         {4, cx + t * 0.5f, cy - t * 0.5f, half, t}};  // Right
+    for (const Arm& a : arms)
+        if (on(a.bit)) ov.fill_rect(a.x, a.y, a.w, a.h, t * 0.2f, pressed, S);
+    ov.stroke_rect(cx - t * 0.5f, cy - arm, t, arm * 2.0f, t * 0.2f, line, outline, S);
+    ov.stroke_rect(cx - arm, cy - t * 0.5f, arm * 2.0f, t, t * 0.2f, line, outline, S);
+
+    auto round_button = [&](const PadCircle& c, int bit, OverlayColor tint, const char* text) {
+        ov.fill_circle(c.x, c.y, c.r, on(bit) ? pressed : tint, S);
+        ov.stroke_circle(c.x, c.y, c.r, line, outline, S);
+        if (ov.text_supported())
+            ov.text(c.x, c.y - 2.6f * mm, 5.2f * mm, label, text, OverlayAlign::Center, S);
+    };
+    round_button(p.a, 0, {196, 52, 64, 190}, "A");
+    round_button(p.b, 1, {40, 120, 200, 190}, "B");
+
+    auto pill = [&](const PadRect& r, int bit, const char* text, float radius) {
+        ov.fill_rect(r.x, r.y, r.w, r.h, radius, on(bit) ? pressed : backing, S);
+        ov.stroke_rect(r.x, r.y, r.w, r.h, radius, line, outline, S);
+        if (ov.text_supported()) {
+            const float size = std::min(r.h * 0.62f, 3.4f * mm);
+            ov.text(r.x + r.w * 0.5f, r.y + (r.h - size) * 0.5f, size, label, text,
+                    OverlayAlign::Center, S);
+        }
+    };
+    pill(p.l, 9, "L", 2.0f * mm);
+    pill(p.r, 8, "R", 2.0f * mm);
+    pill(p.select, 2, "SELECT", p.select.h * 0.5f);
+    pill(p.start, 3, "START", p.start.h * 0.5f);
+}
+void draw_pad_toggle(Backend* b, HostOverlay& ov) {
+    if (!pad_toggle_available(b)) return;
+    const PadLayout p = compute_pad_layout(b);
+    const auto S = OverlaySpace::Drawable;
+    const PadRect& r = p.toggle;
+    bool held = false;
+    for (const auto& t : b->touches) held = held || (t.active && t.toggle);
+    const OverlayColor bg = held ? OverlayColor{80, 210, 255, 170}
+                          : b->pad_visible ? OverlayColor{255, 214, 74, 120}
+                                           : OverlayColor{20, 26, 38, 110};
+    ov.fill_rect(r.x, r.y, r.w, r.h, r.h * 0.3f, bg, S);
+    ov.stroke_rect(r.x, r.y, r.w, r.h, r.h * 0.3f, 1.5f, {230, 238, 248, 150}, S);
+    // Minimal gamepad glyph: a cross on the left, two dots on the right.
+    const float cx = r.x + r.w * 0.32f, cy = r.y + r.h * 0.5f;
+    const float s = r.h * 0.18f;
+    ov.fill_rect(cx - s * 0.4f, cy - s * 1.2f, s * 0.8f, s * 2.4f, 0, {230, 238, 248, 190}, S);
+    ov.fill_rect(cx - s * 1.2f, cy - s * 0.4f, s * 2.4f, s * 0.8f, 0, {230, 238, 248, 190}, S);
+    ov.fill_circle(r.x + r.w * 0.68f, cy - s * 0.5f, s * 0.55f, {230, 238, 248, 190}, S);
+    ov.fill_circle(r.x + r.w * 0.80f, cy + s * 0.5f, s * 0.55f, {230, 238, 248, 190}, S);
+}
+
+void draw_menu_button(Backend* b, HostOverlay& ov) {
+    if (!menu_button_available(b)) return;
+    const auto r = compute_pad_layout(b).menu;
+    const auto space = OverlaySpace::Drawable;
+    ov.fill_rect(r.x, r.y, r.w, r.h, r.h * 0.25f, {20, 26, 38, 170}, space);
+    ov.stroke_rect(r.x, r.y, r.w, r.h, r.h * 0.25f, 1.5f, {230, 238, 248, 190}, space);
+    if (ov.text_supported()) {
+        const float size = 3.4f * b->px_per_mm;
+        ov.text(r.x + r.w * 0.5f, r.y + (r.h - size) * 0.5f, size,
+                {230, 238, 248, 235}, "Menu", OverlayAlign::Center, space);
+    } else {
+        for (int i = -1; i <= 1; ++i) {
+            const float y = r.y + r.h * (0.5f + 0.2f * i);
+            ov.line(r.x + r.w * 0.3f, y, r.x + r.w * 0.7f, y,
+                    1.5f, {230, 238, 248, 235}, space);
+        }
     }
 }
 
-void render_touch_controls(Backend* b) {
-    if (!b || !b->touch_controls || !b->renderer) return;
+// Progress ring for the engine-owned long press (opens runtime settings)
+// when no game policy claims the gesture.
+void draw_engine_long_press(Backend* b, HostOverlay& ov) {
+    if (b->touch_claims & kTouchClaimLongPress) return;
 #if defined(GBARECOMP_RUNTIME_UI)
-    if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui)) return;
-#endif
-    int w = b->base_w;
-    int h = b->base_h;
-#if defined(__ANDROID__)
-    if (SDL_GetRendererOutputSize(b->renderer, &w, &h) != 0 ||
-        w <= 0 || h <= 0) {
-        SDL_GetWindowSize(b->window, &w, &h);
-    }
-#endif
-    const uint16_t held = active_touch_buttons(b);
-    SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_BLEND);
-
-    auto color_for = [b, held](int bit) {
-        if (held & (1u << bit))
-            SDL_SetRenderDrawColor(b->renderer, 255, 214, 74, 220);
-        else if (bit == 0)
-            SDL_SetRenderDrawColor(b->renderer, 255, 92, 98, 148);
-        else if (bit == 1)
-            SDL_SetRenderDrawColor(b->renderer, 83, 196, 255, 148);
-        else
-            SDL_SetRenderDrawColor(b->renderer, 224, 234, 246, 92);
-    };
-#if defined(__ANDROID__)
-    const int dpad_x = static_cast<int>(w * 0.12f);
-    const int dpad_y = static_cast<int>(h * 0.69f);
-    const int arm = std::max(42, static_cast<int>(h * 0.105f));
-    const int thick = std::max(30, static_cast<int>(h * 0.050f));
-    SDL_SetRenderDrawColor(b->renderer, 224, 234, 246, 82);
-    SDL_Rect vertical{dpad_x - thick / 2, dpad_y - arm,
-                      thick, arm * 2};
-    SDL_Rect horizontal{dpad_x - arm, dpad_y - thick / 2,
-                        arm * 2, thick};
-    SDL_RenderFillRect(b->renderer, &vertical);
-    SDL_RenderFillRect(b->renderer, &horizontal);
-
-    const int button_r = std::max(34, static_cast<int>(h * 0.060f));
-    color_for(0);
-    fill_circle(b->renderer, static_cast<int>(w * 0.90f),
-                static_cast<int>(h * 0.62f), button_r);
-    color_for(1);
-    fill_circle(b->renderer, static_cast<int>(w * 0.83f),
-                static_cast<int>(h * 0.78f), button_r);
-
-    SDL_SetRenderDrawColor(b->renderer, 224, 234, 246, 70);
-    const int shoulder_w = static_cast<int>(w * 0.17f);
-    const int shoulder_h = std::max(28, static_cast<int>(h * 0.052f));
-    const int shoulder_pad = std::max(16, static_cast<int>(w * 0.015f));
-    SDL_Rect left_shoulder{shoulder_pad, static_cast<int>(h * 0.055f),
-                           shoulder_w, shoulder_h};
-    SDL_Rect right_shoulder{w - shoulder_pad - shoulder_w,
-                            static_cast<int>(h * 0.055f),
-                            shoulder_w, shoulder_h};
-    SDL_RenderFillRect(b->renderer, &left_shoulder);
-    SDL_RenderFillRect(b->renderer, &right_shoulder);
-
-    const int pill_w = std::max(58, static_cast<int>(w * 0.055f));
-    const int pill_h = std::max(12, static_cast<int>(h * 0.018f));
-    SDL_Rect select{static_cast<int>(w * 0.435f) - pill_w / 2,
-                    static_cast<int>(h * 0.925f), pill_w, pill_h};
-    SDL_Rect start{static_cast<int>(w * 0.565f) - pill_w / 2,
-                   static_cast<int>(h * 0.925f), pill_w, pill_h};
-    SDL_RenderFillRect(b->renderer, &select);
-    SDL_RenderFillRect(b->renderer, &start);
+    if (!b->runtime_ui) return;
 #else
-    const int dpad_x = static_cast<int>(w * 0.17f);
-    const int dpad_y = static_cast<int>(h * 0.70f);
-    const int arm = std::max(8, h / 11);
-    const int thick = std::max(6, h / 17);
-    SDL_SetRenderDrawColor(b->renderer, 235, 245, 255, 70);
-    SDL_Rect vertical{dpad_x - thick / 2, dpad_y - arm,
-                      thick, arm * 2};
-    SDL_Rect horizontal{dpad_x - arm, dpad_y - thick / 2,
-                        arm * 2, thick};
-    SDL_RenderFillRect(b->renderer, &vertical);
-    SDL_RenderFillRect(b->renderer, &horizontal);
-
-    const int button_r = std::max(7, h / 18);
-    color_for(0);
-    fill_circle(b->renderer, static_cast<int>(w * 0.87f),
-                static_cast<int>(h * 0.62f), button_r);
-    color_for(1);
-    fill_circle(b->renderer, static_cast<int>(w * 0.74f),
-                static_cast<int>(h * 0.76f), button_r);
-
-    SDL_SetRenderDrawColor(b->renderer, 235, 245, 255, 70);
-    SDL_Rect left_shoulder{0, 0, static_cast<int>(w * 0.24f),
-                           std::max(5, h / 14)};
-    SDL_Rect right_shoulder{static_cast<int>(w * 0.76f), 0,
-                            static_cast<int>(w * 0.24f),
-                            std::max(5, h / 14)};
-    SDL_RenderFillRect(b->renderer, &left_shoulder);
-    SDL_RenderFillRect(b->renderer, &right_shoulder);
-    SDL_Rect select{static_cast<int>(w * 0.40f), static_cast<int>(h * 0.87f),
-                    static_cast<int>(w * 0.07f), std::max(3, h / 32)};
-    SDL_Rect start{static_cast<int>(w * 0.53f), static_cast<int>(h * 0.87f),
-                   static_cast<int>(w * 0.07f), std::max(3, h / 32)};
-    SDL_RenderFillRect(b->renderer, &select);
-    SDL_RenderFillRect(b->renderer, &start);
+    return;
 #endif
-
-    for (const auto& touch : b->touches) {
-        if (!touch.active || !touch.long_press_candidate) continue;
-        const Uint32 elapsed = SDL_GetTicks() - touch.started_at;
-        const float progress =
-            std::min(1.0f, static_cast<float>(elapsed) / 650.0f);
-        SDL_SetRenderDrawColor(b->renderer, 80, 210, 255, 190);
-        SDL_Rect bar{static_cast<int>(w * 0.30f), std::max(2, h / 30),
-                     static_cast<int>(w * 0.40f * progress),
-                     std::max(2, h / 45)};
-        SDL_RenderFillRect(b->renderer, &bar);
+    const TouchHub& hub = TouchHub::instance();
+    const std::uint32_t hold = hub.gesture_config().long_press_ms;
+    const std::uint32_t now = touch_clock_ms();
+    for (const TouchPointSnapshot& pt : hub.points()) {
+        if (pt.moved || pt.long_pressed) continue;
+        const std::uint32_t elapsed = now - pt.down_ms;
+        if (elapsed < 150 || hold == 0) continue;
+        const float progress = std::min(1.0f, static_cast<float>(elapsed) / hold);
+        const float r = 7.0f * b->px_per_mm;
+        ov.arc(pt.drawable_x, pt.drawable_y, r, 1.2f * b->px_per_mm, 0.0f, progress,
+               {80, 210, 255, 200}, OverlaySpace::Drawable);
     }
-    SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(b->renderer, 7, 11, 20, 255);
+}
+
+// Persist [Touch] pad_visible in config.ini, preserving every other section.
+void save_touch_config(const Backend* b) {
+    if (b->touch_config_dir.empty()) return;
+    const std::string path = b->touch_config_dir + "/config.ini";
+    std::vector<std::string> kept;
+    {
+        std::ifstream f(path);
+        std::string line;
+        bool in_section = false;
+        while (std::getline(f, line)) {
+            while (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t s = line.find_first_not_of(" \t");
+            const bool header = s != std::string::npos && line[s] == '[';
+            if (header)
+                in_section = line.compare(s, 7, "[Touch]") == 0 ||
+                             line.compare(s, 7, "[Audio]") == 0;
+            if (in_section) continue;
+            kept.push_back(line);
+        }
+    }
+    while (!kept.empty() && kept.back().empty()) kept.pop_back();
+    std::ofstream f(path, std::ios::trunc);
+    if (!f) return;
+    for (const auto& l : kept) f << l << "\n";
+    if (!kept.empty()) f << "\n";
+    f << "[Touch]\n";
+    if (b->pad_choice_saved)
+        f << "pad_visible = " << (b->pad_visible ? 1 : 0) << "\n";
+    if (b->toggle_pos_saved) {
+        f << "toggle_x = " << b->toggle_fx << "\n";
+        f << "toggle_y = " << b->toggle_fy << "\n";
+    }
+    if (b->audio_enhanced_saved) {
+        f << "\n[Audio]\n";
+        f << "enhanced = " << (b->audio_enhanced ? 1 : 0) << "\n";
+    }
 }
 
 // GBA KEYINPUT bit order: 0=A 1=B 2=Sel 3=Sta 4=Right 5=Left 6=Up 7=Down 8=R 9=L.
@@ -874,15 +1363,17 @@ runtime::ColorSettings resolve_color_settings(const char* toml_screen) {
     return s;
 }
 
-// SDL audio pull callback: render exactly `len` bytes of device-rate mono S16
+// SDL audio pull callback: render exactly `len` bytes of device-rate stereo S16
 // from the bridge ring. The bridge emits faded silence (not raw zeros) before
 // prime / on underrun, so a momentarily-starved producer no longer clicks.
 void gba_audio_callback(void* userdata, Uint8* stream, int len) {
     auto* b = static_cast<Backend*>(userdata);
-    int frames = len / static_cast<int>(sizeof(int16_t)); // mono
-    if (b && b->bridge_ready) {
+    SDL_memset(stream, 0, len);
+    int frames = len / static_cast<int>(2 * sizeof(int16_t));
+    if (b && b->audio_mtx) {
         SDL_LockMutex(b->audio_mtx);
-        rab_pull(&b->bridge, reinterpret_cast<int16_t*>(stream), frames);
+        if (b->bridge_ready)
+            rab_pull(&b->bridge, reinterpret_cast<int16_t*>(stream), frames);
         SDL_UnlockMutex(b->audio_mtx);
     } else {
         SDL_memset(stream, 0, len);
@@ -933,37 +1424,288 @@ void runtime_imgui_shutdown(Backend* b) {
     b->runtime_imgui_ready = false;
 }
 
-void runtime_imgui_render(Backend* b) {
-    if (!b->runtime_imgui_ready || !b->runtime_ui ||
-        !recomp_runtime_ui_is_open(b->runtime_ui)) {
-        return;
-    }
-    ImGui::SetCurrentContext(b->runtime_imgui_context);
+bool runtime_menu_open(const Backend* b) {
+    return b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui);
+}
+#endif
 
-    // Native GBA presentation uses a 240x160 SDL logical size. ImGui must see
-    // and render into the full drawable, then the exact game state must be
-    // restored before the next frame.
+// Show FPS: the readout in a corner of the screen, for full-screen and
+// handheld play where there is no title bar to carry it.
+void draw_fps(Backend* b, HostOverlay& ov) {
+    if (!b->fps_readout || b->fps_value <= 0.0 || !ov.text_supported()) return;
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.1f fps", b->fps_value);
+    const float mm = ov.drawable_px_per_mm();
+    const float size = 3.0f * mm, pad = 1.0f * mm;
+    const float w = ov.text_width(text, size, OverlaySpace::Drawable) + pad * 2.0f;
+    const float h = size + pad * 2.0f;
+    const HostOverlay::Insets in = ov.safe_insets();
+    const float x = static_cast<float>(in.left) + pad * 2.0f;
+    const float y = static_cast<float>(in.top) + pad * 2.0f;
+    ov.fill_rect(x, y, w, h, pad, {0, 0, 0, 170}, OverlaySpace::Drawable);
+    ov.text(x + pad, y + pad, size, {255, 255, 255, 235}, text, OverlayAlign::Left,
+            OverlaySpace::Drawable);
+}
+
+// Host chrome drawn over the game image, in order: the game's host overlay,
+// the virtual pad and its toggle, the engine long-press cue, then (runtime UI
+// builds) the settings menu on top. Nothing here reads or writes guest state
+// except through the game's own overlay callback.
+void draw_host_chrome(Backend* b, HostOverlay& ov, bool menu_open) {
+    if (menu_open) return;
+    draw_fps(b, ov);
+    if (b->host_overlay) b->host_overlay(&ov);
+    draw_touch_pad(b, ov);
+    draw_pad_toggle(b, ov);
+    draw_menu_button(b, ov);
+    draw_engine_long_press(b, ov);
+}
+
+void render_host_layers(Backend* b) {
+#if defined(GBARECOMP_RUNTIME_UI)
+    const bool menu_open = runtime_menu_open(b);
+#else
+    const bool menu_open = false;
+#endif
+    const bool chrome = !menu_open &&
+        (b->host_overlay || b->fps_readout || (b->pad_visible && b->touch_controls) ||
+         pad_toggle_available(b) || touch_input_enabled(b));
+    if (!chrome && !menu_open) return;
+
+    // Native GBA presentation uses a 240x160 SDL logical size. Host chrome
+    // renders into the full drawable, then the exact game state is restored.
     int logical_w = 0;
     int logical_h = 0;
     SDL_Rect viewport{};
+    float scale_x = 1.0f, scale_y = 1.0f;
     SDL_RenderGetLogicalSize(b->renderer, &logical_w, &logical_h);
+    SDL_RenderGetScale(b->renderer, &scale_x, &scale_y);
+    // Query the viewport in drawable pixels. At fractional logical scales,
+    // SDL rounds a logical-coordinate viewport down to whole guest pixels.
+    // Restoring that rounded rectangle would shrink/shift subsequent frames.
+    SDL_RenderSetScale(b->renderer, 1.0f, 1.0f);
     SDL_RenderGetViewport(b->renderer, &viewport);
     SDL_RenderSetLogicalSize(b->renderer, 0, 0);
     SDL_RenderSetViewport(b->renderer, nullptr);
+    const std::uint32_t now = touch_clock_ms();
 
-    ImGui_ImplSDLRenderer2_NewFrame();
-    ImGui_ImplSDL2_NewFrame();
-    ImGui::NewFrame();
-    recomp_runtime_ui_render_imgui(b->runtime_ui);
-    ImGui::Render();
-    ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), b->renderer);
+#if defined(GBARECOMP_RUNTIME_UI)
+    if (b->runtime_imgui_ready) {
+        ImGui::SetCurrentContext(b->runtime_imgui_context);
+        ImGui_ImplSDLRenderer2_NewFrame();
+        ImGui_ImplSDL2_NewFrame();
+        ImGui::NewFrame();
+        ImGuiOverlay ov(b, ImGui::GetBackgroundDrawList(), now);
+        draw_host_chrome(b, ov, menu_open);
+        if (menu_open) recomp_runtime_ui_render_imgui(b->runtime_ui);
+        ImGui::Render();
+        ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), b->renderer);
+    } else
+#endif
+    {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        SdlOverlay ov(b, b->renderer, now);
+        draw_host_chrome(b, ov, menu_open);
+#endif
+    }
 
     SDL_RenderSetLogicalSize(b->renderer, logical_w, logical_h);
+    SDL_RenderSetScale(b->renderer, 1.0f, 1.0f);
     SDL_RenderSetViewport(b->renderer, &viewport);
+    // SDL2-compat reports the effective logical*user scale, while SetScale
+    // accepts the user factor. Native SDL2 uses an absolute scale. Observe
+    // each backend's effective unit factor instead of reapplying the logical
+    // letterbox multiplier on every overlay frame (3 -> 9 -> 27 -> ...).
+    float unit_scale_x = 1.0f, unit_scale_y = 1.0f;
+    SDL_RenderGetScale(b->renderer, &unit_scale_x, &unit_scale_y);
+    SDL_RenderSetScale(b->renderer,
+        scale_x / (unit_scale_x > 0.0f ? unit_scale_x : 1.0f),
+        scale_y / (unit_scale_y > 0.0f ? unit_scale_y : 1.0f));
+    SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
 }
 
-bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+// The presentation rectangle every present path uses, so touch mapping and
+// host chrome follow exactly what was drawn.
+PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_h) {
+    int drawable_w = 0;
+    int drawable_h = 0;
+#if defined(__ANDROID__)
+    if (SDL_GetRendererOutputSize(b->renderer, &drawable_w, &drawable_h) != 0 ||
+        drawable_w <= 0 || drawable_h <= 0) {
+        SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
+    }
+    // Fit every game to the real Activity surface at its selected aspect.
+    // Touch controls already draw over that surface and use this same layout
+    // for input mapping; reserving fixed side rails shrinks pad-only games
+    // even when the player uses a controller or hides the pad.
+    PresentationLayout layout = compute_adaptive_presentation_layout(
+        drawable_w, drawable_h, b->base_w, b->base_h);
+#else
+    PresentationLayout layout{};
+    if (!b->expanded_view && !b->resize_driven_view) {
+        // Mirror SDL_RenderSetLogicalSize's letterbox so touch maps exactly.
+        if (SDL_GetRendererOutputSize(b->renderer, &drawable_w, &drawable_h) != 0)
+            SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
+        if (drawable_w > 0 && drawable_h > 0) {
+            const float want = static_cast<float>(b->base_w) / b->base_h;
+            const float real = static_cast<float>(drawable_w) / drawable_h;
+            if (std::fabs(want - real) < 0.0001f) {
+                layout = {0, 0, drawable_w, drawable_h, 0};
+            } else if (want > real) {
+                const float scale = static_cast<float>(drawable_w) / b->base_w;
+                const int h = static_cast<int>(std::floor(b->base_h * scale));
+                layout = {0, (drawable_h - h) / 2, drawable_w, h, 0};
+            } else {
+                const float scale = static_cast<float>(drawable_h) / b->base_h;
+                const int w = static_cast<int>(std::floor(b->base_w * scale));
+                layout = {(drawable_w - w) / 2, 0, w, drawable_h, 0};
+            }
+        }
+    } else {
+        // Preserve the established renderer-output path for fixed-width
+        // extended views (including MMZ). Resize-driven view uses the same
+        // live client dimensions that selected its logical width, so the
+        // texture and destination cannot disagree on backends whose renderer
+        // output stays pinned to the original streaming target.
+        if (b->resize_driven_view) {
+            SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
+        } else if (SDL_GetRendererOutputSize(
+                       b->renderer, &drawable_w, &drawable_h) != 0) {
+            SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
+        }
+        layout = b->resize_driven_view
+            ? compute_adaptive_presentation_layout(drawable_w, drawable_h, b->base_w, b->base_h)
+            : compute_presentation_layout(drawable_w, drawable_h, b->base_w, b->base_h);
+    }
+#endif
+    if (b->integer_scale)
+        layout = compute_integer_presentation_layout(drawable_w, drawable_h, b->base_w, b->base_h);
+    // Portrait top anchoring (per-present game request): the image hugs the
+    // top safe edge so host-drawn controls get all of the space below it.
+#if defined(__ANDROID__)
+    const bool explicit_destination = true;
+#else
+    // The fixed native desktop path presents through SDL's logical size,
+    // which always centres; only explicit-destination paths can anchor.
+    const bool explicit_destination = b->expanded_view || b->resize_driven_view || b->integer_scale;
+#endif
+    if (explicit_destination && b->anchor_top && drawable_h > drawable_w &&
+        layout.height > 0 && layout.height < drawable_h) {
+        layout.y = std::min(b->safe_insets.top, drawable_h - layout.height);
+    }
+    *out_w = drawable_w;
+    *out_h = drawable_h;
+    return layout;
+}
+
+void publish_touch_presentation(Backend* b) {
+    TouchPresentation p;
+    p.drawable_width = b->last_drawable_w;
+    p.drawable_height = b->last_drawable_h;
+    p.layout = b->last_layout;
+    p.view_width = b->base_w;
+    p.view_height = b->base_h;
+    p.extra_left = b->margin_left;
+    p.extra_right = b->margin_right;
+    p.extra_top = b->margin_top;
+    p.extra_bottom = b->margin_bottom;
+    p.drawable_px_per_mm = b->px_per_mm;
+    p.safe_insets = b->safe_insets;
+    TouchHub::instance().set_presentation(p);
+}
+
+#if defined(GBARECOMP_RUNTIME_UI)
+// Open the runtime settings menu from a touch gesture and make sure the
+// fingers that triggered it cannot click the freshly opened menu.
+void open_runtime_menu_from_touch(Backend* b) {
+    if (!b->runtime_ui || recomp_runtime_ui_is_open(b->runtime_ui)) return;
+    int active_fingers = 0;
+    for (const auto& t : b->touches)
+        if (t.active) ++active_fingers;
+    recomp_runtime_ui_open(b->runtime_ui);
+    b->runtime_ui_suppressed_touch_releases = active_fingers;
+    b->runtime_ui_suppress_touch_until =
+        active_fingers ? 0 : SDL_GetTicks() + 250;
+    if (b->runtime_imgui_ready) {
+        ImGui::SetCurrentContext(b->runtime_imgui_context);
+        ImGui::GetIO().ClearInputMouse();
+    }
+    TouchHub::instance().cancel_all(touch_clock_ms());
+    clear_touches(b);
+}
+#endif
+
+#if defined(GBARECOMP_RUNTIME_UI)
+
+// A direction from the D-pad or the left stick: forwarded, and remembered so
+// runtime_ui_repeat() repeats it while held.
+void runtime_ui_direction(Backend* b, RecompRuntimeUiInput input, bool pressed) {
+    recomp_runtime_ui_handle_input(b->runtime_ui, input, pressed ? 1 : 0, 0);
+    if (pressed) {
+        b->runtime_ui_dir = static_cast<int>(input);
+        b->runtime_ui_dir_since = b->runtime_ui_dir_last = SDL_GetTicks();
+    } else if (b->runtime_ui_dir == static_cast<int>(input)) {
+        b->runtime_ui_dir = -1;
+    }
+}
+
+// Controller buttons and the stick send no repeats of their own: a direction
+// held for 380 ms then steps every 90 ms, as a held arrow key does.
+void runtime_ui_repeat(Backend* b) {
+    RecompRuntimeUi* ui = b->runtime_ui;
+    if (!ui || !recomp_runtime_ui_is_open(ui)) {
+        b->runtime_ui_dir = -1;
+        b->runtime_ui_stick_x = b->runtime_ui_stick_y = 0;
+        return;
+    }
+#if defined(RECOMP_RUNTIME_UI_HAS_TEXT)
+    if (recomp_runtime_ui_wants_text_input(ui)) {
+        b->runtime_ui_dir = -1;
+        b->runtime_ui_stick_x = b->runtime_ui_stick_y = 0;
+        return;
+    }
+#endif
+    if (b->runtime_ui_dir < 0) return;
+    const Uint32 now = SDL_GetTicks();
+    if (now - b->runtime_ui_dir_since < 380 || now - b->runtime_ui_dir_last < 90) return;
+    b->runtime_ui_dir_last = now;
+    recomp_runtime_ui_handle_input(ui, static_cast<RecompRuntimeUiInput>(b->runtime_ui_dir), 1, 1);
+}
+
+void runtime_ui_toggle(RecompRuntimeUi* ui) {
+    if (recomp_runtime_ui_is_open(ui)) recomp_runtime_ui_close(ui);
+    else recomp_runtime_ui_open(ui);
+}
+
+bool runtime_ui_event(Backend* b, const SDL_Event& e) {
+    RecompRuntimeUi* ui = b->runtime_ui;
     if (!ui) return false;
+    // From a controller the menu opens and closes with a stick click (L3/R3,
+    // which GBA games have no use for) or the Select+Start chord, for
+    // handhelds whose Guide/Home button belongs to the system. Start also
+    // closes an open menu.
+    if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) {
+        const Uint8 button = e.cbutton.button;
+        const bool down = e.type == SDL_CONTROLLERBUTTONDOWN;
+        SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+        if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK || button == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
+            if (down) runtime_ui_toggle(ui);
+            return true;
+        }
+        if (down && pad &&
+            ((button == SDL_CONTROLLER_BUTTON_START &&
+              SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+             (button == SDL_CONTROLLER_BUTTON_BACK &&
+              SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)))) {
+            b->runtime_ui_chord_held = true;
+            runtime_ui_toggle(ui);
+            return true;
+        }
+        if (button == SDL_CONTROLLER_BUTTON_START && recomp_runtime_ui_is_open(ui)) {
+            if (down && !b->runtime_ui_chord_held) recomp_runtime_ui_close(ui);
+            return true;
+        }
+    }
     if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
         !recomp_runtime_ui_is_open(ui)) {
         recomp_runtime_ui_open(ui);
@@ -981,8 +1723,31 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
 #if defined(RECOMP_RUNTIME_UI_HAS_TEXT)
     if (recomp_runtime_ui_wants_text_input(ui)) return true;
 #endif
+    // The left stick moves through an open menu like the D-pad.
+    if (e.type == SDL_CONTROLLERAXISMOTION) {
+        if (!recomp_runtime_ui_is_open(ui)) return false;
+        const bool x_axis = e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX;
+        if (!x_axis && e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTY) return true;
+        const int dir = e.caxis.value > 16000 ? 1 : e.caxis.value < -16000 ? -1 : 0;
+        int& held = x_axis ? b->runtime_ui_stick_x : b->runtime_ui_stick_y;
+        if (dir == held) return true;
+        auto input = [x_axis](int d) {
+            return x_axis ? (d < 0 ? RECOMP_RUNTIME_UI_INPUT_LEFT : RECOMP_RUNTIME_UI_INPUT_RIGHT)
+                          : (d < 0 ? RECOMP_RUNTIME_UI_INPUT_UP : RECOMP_RUNTIME_UI_INPUT_DOWN);
+        };
+        if (held) runtime_ui_direction(b, input(held), false);
+        held = dir;
+        if (dir) runtime_ui_direction(b, input(dir), true);
+        return true;
+    }
     if (e.type != SDL_KEYDOWN && e.type != SDL_KEYUP &&
         e.type != SDL_CONTROLLERBUTTONDOWN && e.type != SDL_CONTROLLERBUTTONUP)
+        return false;
+    // Platform Back closes an open menu; while the menu is closed it belongs
+    // to the touch layer (a Back gesture for the game, or opening the menu).
+    if ((e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
+        e.key.keysym.scancode == SDL_SCANCODE_AC_BACK &&
+        !recomp_runtime_ui_is_open(ui))
         return false;
     RecompRuntimeUiInput input;
     bool mapped = true;
@@ -990,7 +1755,8 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
     const int repeat = e.type == SDL_KEYDOWN ? e.key.repeat : 0;
     if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
         switch (e.key.keysym.scancode) {
-            case SDL_SCANCODE_ESCAPE: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
+            case SDL_SCANCODE_ESCAPE:
+            case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
             case SDL_SCANCODE_UP: input = RECOMP_RUNTIME_UI_INPUT_UP; break;
             case SDL_SCANCODE_DOWN: input = RECOMP_RUNTIME_UI_INPUT_DOWN; break;
             case SDL_SCANCODE_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
@@ -1007,10 +1773,22 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
                     else recomp_runtime_ui_open(ui);
                 }
                 return true;
-            case SDL_CONTROLLER_BUTTON_DPAD_UP: input = RECOMP_RUNTIME_UI_INPUT_UP; break;
-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: input = RECOMP_RUNTIME_UI_INPUT_DOWN; break;
-            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
-            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
+            case SDL_CONTROLLER_BUTTON_DPAD_UP:
+            case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+            case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+                if (recomp_runtime_ui_is_open(ui)) {
+                    const Uint8 button = e.cbutton.button;
+                    runtime_ui_direction(
+                        b,
+                        button == SDL_CONTROLLER_BUTTON_DPAD_UP ? RECOMP_RUNTIME_UI_INPUT_UP
+                        : button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? RECOMP_RUNTIME_UI_INPUT_DOWN
+                        : button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? RECOMP_RUNTIME_UI_INPUT_LEFT
+                                                                    : RECOMP_RUNTIME_UI_INPUT_RIGHT,
+                        pressed != 0);
+                    return true;
+                }
+                return false;
             case SDL_CONTROLLER_BUTTON_A: input = RECOMP_RUNTIME_UI_INPUT_ACCEPT; break;
             case SDL_CONTROLLER_BUTTON_B: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
             default: mapped = false; break;
@@ -1035,7 +1813,7 @@ bool HostWindow::is_available() { return true; }
 bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                       const char* screen, bool linear_filter, bool sharp_filter,
                       bool resize_driven_view,
-                      bool freely_resizable_window) {
+                      bool freely_resizable_window, int audio_rate) {
     if (open_) return true;
     if (scale < 1) scale = 1;
     if (base_w < 1) base_w = 240;
@@ -1092,21 +1870,61 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     if (const char* touch_env = std::getenv("GBARECOMP_TOUCH_CONTROLS"))
         b->touch_controls = *touch_env && *touch_env != '0';
 #endif
+    b->pad_visible = b->touch_controls;
+    // Desktop validation of inset-aware layouts: GBARECOMP_SAFE_INSETS=l,t,r,b
+    // (drawable pixels). Android supplies real cutout insets separately.
+    if (const char* insets = std::getenv("GBARECOMP_SAFE_INSETS")) {
+        int l = 0, t = 0, r = 0, bo = 0;
+        if (std::sscanf(insets, "%d,%d,%d,%d", &l, &t, &r, &bo) == 4) {
+            b->safe_insets = {std::max(0, l), std::max(0, t), std::max(0, r),
+                              std::max(0, bo)};
+            b->insets_from_env = true;
+        }
+    }
+#if defined(__ANDROID__)
+    // Deliver the system Back button as SDL_SCANCODE_AC_BACK instead of letting
+    // the Activity finish; the touch layer maps it to a Back gesture.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    // Keep pumping while paused: the runtime persists saves on
+    // WILLENTERBACKGROUND and then blocks itself in wait_for_foreground().
+    // SDL's own blocking would stall inside SDL_PollEvent before those events
+    // are ever delivered, so a backgrounded-then-killed app lost progress.
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+#endif
     std::memcpy(b->bind_sc, kDefaultBinds, sizeof(kDefaultBinds));
     for (int h = 0; h < HK_COUNT; ++h)
         b->hotkeys[h] = parse_hotkey(kHotkeyDefaults[h]);
     // Linear vs nearest scaling is a texture-creation-time hint.
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear_filter ? "linear" : "nearest");
-    const int win_w = base_w * scale;
-    const int win_h = base_h * scale;
-    Uint32 window_flags = SDL_WINDOW_SHOWN |
+    int win_w = base_w * scale;
+    int win_h = base_h * scale;
+    const char* hidden_env = std::getenv("GBARECOMP_WINDOW_HIDDEN");
+    // Unattended capture: a never-shown window of exactly the capture size.
+    const bool capturing = gbarecomp::capture::requested();
+    if (capturing) {
+        int cw = 0, ch = 0;
+        gbarecomp::capture::window_size(&cw, &ch);
+        if (cw > 0 && ch > 0) { win_w = cw; win_h = ch; }
+    }
+    const bool hidden_window = capturing || (hidden_env && *hidden_env && *hidden_env != '0');
+    Uint32 window_flags = (hidden_window ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) |
         ((b->expanded_view || b->resize_driven_view ||
           b->freely_resizable_window)
              ? static_cast<Uint32>(SDL_WINDOW_RESIZABLE) : Uint32{0});
 #if defined(__ANDROID__)
-    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    // SDLActivity maps this hint (plus RESIZABLE) onto the Activity's
+    // requested orientation; "any" becomes a full-sensor, live-rotating app.
+    const char* orientation_hint =
+        orientation_policy_ == 2 ? "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown"
+        : orientation_policy_ == 1 ? "Portrait PortraitUpsideDown"
+                                   : "LandscapeLeft LandscapeRight";
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, orientation_hint);
+    if (orientation_policy_ == 2) window_flags |= SDL_WINDOW_RESIZABLE;
     window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS;
 #endif
+    // Explicit unattended native-front-end override; owner handoffs omit it.
+    if (const char* hidden = std::getenv("GBARECOMP_QA_HIDDEN"); hidden && hidden[0] == '1')
+        window_flags = (window_flags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN;
     b->window = SDL_CreateWindow(title ? title : "gbarecomp",
                                  SDL_WINDOWPOS_CENTERED,
                                  SDL_WINDOWPOS_CENTERED,
@@ -1121,6 +1939,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
 #if defined(__ANDROID__)
     b->fullscreen = 1;
 #endif
+    {
+        // Physical density for touch targets and gesture thresholds.
+        float ddpi = 0.0f;
+        const int display = SDL_GetWindowDisplayIndex(b->window);
+        if (display < 0 || SDL_GetDisplayDPI(display, &ddpi, nullptr, nullptr) != 0 ||
+            ddpi < 40.0f) {
+            ddpi = 96.0f;
+        }
+        b->logical_px_per_mm = ddpi / 25.4f;
+        if (const char* env = std::getenv("GBARECOMP_TOUCH_DPI")) {
+            const float forced = static_cast<float>(std::atof(env));
+            if (forced >= 40.0f) {
+                ddpi = forced;
+                b->dpi_from_env = true;
+            }
+        }
+        b->px_per_mm = ddpi / 25.4f;
+    }
     // FramePacer is the sole emulation clock at the GBA's native 59.7275 Hz.
     // Do not put a blocking monitor-VSync present in series with it by default:
     // on a 165 Hz display that consumed a measured 4 ms median / 11 ms p95 of
@@ -1130,8 +1966,15 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     // can opt in with GBARECOMP_VSYNC=1. GBARECOMP_NO_VSYNC remains the final
     // override for existing launch scripts and A/B diagnostics.
 #if defined(_WIN32)
+#if defined(GBARECOMP_GPU_HD_EXPERIMENT)
+    const bool renderer_default_owned =
+        SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER,"direct3d11",SDL_HINT_DEFAULT);
+#else
     SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "direct3d11",
                             SDL_HINT_DEFAULT);
+#endif
+#elif defined(GBARECOMP_GPU_HD_EXPERIMENT)
+    const bool renderer_default_owned = !SDL_GetHint(SDL_HINT_RENDER_DRIVER);
 #endif
     const char* vsync_env = std::getenv("GBARECOMP_VSYNC");
     const char* no_vsync_env = std::getenv("GBARECOMP_NO_VSYNC");
@@ -1144,7 +1987,23 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     const Uint32 renderer_flags = SDL_RENDERER_ACCELERATED |
         (want_vsync ? static_cast<Uint32>(SDL_RENDERER_PRESENTVSYNC)
                     : Uint32{0});
+#if defined(GBARECOMP_GPU_HD_EXPERIMENT)
+    int preferred_driver = -1;
+    if (prefer_gpu_hd_ && renderer_default_owned && !std::getenv("SDL_RENDER_DRIVER")) {
+        for (int i=0;i<SDL_GetNumRenderDrivers();++i) {
+            SDL_RendererInfo info{};
+            if (SDL_GetRenderDriverInfo(i,&info)==0 && info.name && !std::strcmp(info.name,"opengl"))
+                preferred_driver=i;
+        }
+    }
+    // Select this window's backend directly. Keep existing process hints and
+    // compatibility with SDL releases before SDL_ResetHint was introduced.
+    b->renderer = SDL_CreateRenderer(b->window, preferred_driver, renderer_flags);
+    if (!b->renderer && preferred_driver>=0)
+        b->renderer=SDL_CreateRenderer(b->window,-1,renderer_flags);
+#else
     b->renderer = SDL_CreateRenderer(b->window, -1, renderer_flags);
+#endif
     if (!b->renderer && want_vsync) {
         std::fprintf(stderr,
                      "host_window: synchronized renderer unavailable; "
@@ -1154,6 +2013,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
             b->window, -1, SDL_RENDERER_ACCELERATED);
     }
     if (!b->renderer) {
+        std::fprintf(stderr, "host_window: accelerated renderer failed: %s\n", SDL_GetError());
         // Fall back to software renderer if accelerated path is
         // unavailable (headless Windows, RDP, etc.).
         b->renderer = SDL_CreateRenderer(b->window, -1, SDL_RENDERER_SOFTWARE);
@@ -1183,10 +2043,10 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     }
     b->cadence.init();
 #if defined(__ANDROID__)
-    // Mobile presentation owns the whole drawable: a centered integer-scaled
-    // game viewport plus dedicated side rails for touch controls.
+    // Mobile presentation fits the game to the whole drawable; host controls
+    // and their input mapping share the explicit presentation rectangle.
     SDL_RenderSetLogicalSize(b->renderer, 0, 0);
-    SDL_SetRenderDrawColor(b->renderer, 7, 11, 20, 255);
+    SDL_SetRenderDrawColor(b->renderer, 0, 0, 0, 255);
 #else
     if (b->expanded_view || b->resize_driven_view) {
         // The destination viewport is computed explicitly in present() so
@@ -1201,27 +2061,43 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     }
 #endif
 
-    b->texture = SDL_CreateTexture(b->renderer,
-                                   SDL_PIXELFORMAT_RGB24,
-                                   SDL_TEXTUREACCESS_STREAMING,
-                                   base_w, base_h);
-    if (!b->texture) {
-        std::fprintf(stderr, "host_window: SDL_CreateTexture failed: %s\n",
-                     SDL_GetError());
-        SDL_DestroyRenderer(b->renderer);
-        SDL_DestroyWindow(b->window);
-        delete b;
+#if defined(GBARECOMP_NATIVE_PRESENTATION)
+    // Prefer an advertised native 32-bit texture. This folds screen grading
+    // and SDL's otherwise separate RGB24 conversion into one portable pass.
+    SDL_RendererInfo upload_info{};
+    if (SDL_GetRendererInfo(b->renderer, &upload_info) == 0) {
+        for (const Uint32 wanted : {SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_ABGR8888}) {
+            for (Uint32 i = 0; i < upload_info.num_texture_formats; ++i) {
+                if (upload_info.texture_formats[i] == wanted) { b->texture_format = wanted; break; }
+            }
+            if (b->texture_format != SDL_PIXELFORMAT_RGB24) break;
+        }
+    }
+#endif
+    b->presentation = rp_sdl2_create(b->renderer, b->texture_format, base_w, base_h,
+        b->linear_filter && !b->integer_scale);
+    if (!b->presentation && b->texture_format != SDL_PIXELFORMAT_RGB24) {
+        b->texture_format = SDL_PIXELFORMAT_RGB24;
+        b->presentation = rp_sdl2_create(b->renderer, b->texture_format, base_w, base_h,
+            b->linear_filter && !b->integer_scale);
+    }
+    if (!b->presentation) {
+        std::fprintf(stderr, "host_window: presentation texture: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(b->renderer); SDL_DestroyWindow(b->window); delete b;
         return false;
     }
+    b->texture = rp_sdl2_texture(b->presentation);
+    std::fprintf(stderr, "host_window: upload_format=%s packing=%u hidden=%u focused=%u\n",
+        SDL_GetPixelFormatName(b->texture_format), b->texture_format != SDL_PIXELFORMAT_RGB24 ? 1u : 0u,
+        (SDL_GetWindowFlags(b->window) & SDL_WINDOW_HIDDEN) ? 1u : 0u,
+        (SDL_GetWindowFlags(b->window) & SDL_WINDOW_INPUT_FOCUS) ? 1u : 0u);
 #if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(
-        b->texture,
-        b->linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    rp_sdl2_set_linear(b->presentation, b->linear_filter && !b->integer_scale);
 #endif
 
 #if defined(GBARECOMP_RUNTIME_UI)
     if (!runtime_imgui_init(b)) {
-        SDL_DestroyTexture(b->texture);
+        rp_sdl2_destroy(b->presentation);
         SDL_DestroyRenderer(b->renderer);
         SDL_DestroyWindow(b->window);
         delete b;
@@ -1232,19 +2108,12 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     open_first_game_controller(b);
     open_device_gyro(b);
 
-    // Open the audio device at 65536 Hz mono 16-bit signed. The
-    // running BIOS sets SOUNDBIAS resolution=1 which raises the
-    // mixer's effective sample rate from 32768 to 65536; opening
-    // the device at 32768 (the power-on default) caused SDL to play
-    // back at half speed, hit the 250 ms queue cap, and flush —
-    // audible as muffled / watery chime artifacts. SDL2 resamples
-    // internally if the host hardware doesn't natively support
-    // 65536, so this rate is portable. Failure is non-fatal —
-    // silent video still works.
+    // The host device receives stereo S16. Both playback modes convert from
+    // the block's SOUNDBIAS rate; the initial device rate is only a preference.
     SDL_AudioSpec want{};
-    want.freq     = 65536;
+    want.freq     = audio_rate >= 8000 && audio_rate <= 96000 ? audio_rate : 65536;
     want.format   = AUDIO_S16SYS;
-    want.channels = 1;
+    want.channels = 2;
     want.samples  = 1024;  // ~15 ms callback quantum at 65 kHz
     const char* direct_audio_env = std::getenv("GBARECOMP_AUDIO_DIRECT");
     b->audio_direct =
@@ -1252,24 +2121,25 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     want.callback = b->audio_direct ? nullptr : gba_audio_callback;
     want.userdata = b->audio_direct ? nullptr : b;
     SDL_AudioSpec got{};
-    // In direct mode, disallow application-visible format changes so SDL
-    // converts the exact 65536 Hz mono stream to the physical device itself.
-    // Bridge mode instead opens at the native rate and performs that clock
-    // conversion in RAB.
     const char* audio_device_env = std::getenv("GBARECOMP_AUDIO_DEVICE");
     const char* audio_device_name =
         audio_device_env && *audio_device_env ? audio_device_env : nullptr;
-    b->audio_dev = SDL_OpenAudioDevice(audio_device_name, /*iscapture=*/0,
+    // Capture taps the mix in push_audio_stereo_block(); no host device.
+    b->audio_dev = capturing ? 0 : SDL_OpenAudioDevice(audio_device_name, /*iscapture=*/0,
                                        &want, &got,
-                                       b->audio_direct
-                                           ? 0
-                                           : SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+                                       SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+    if (b->audio_dev && (got.channels != 2 || got.format != AUDIO_S16SYS || got.freq <= 0)) {
+        SDL_CloseAudioDevice(b->audio_dev);
+        b->audio_dev = 0;
+    }
     if (b->audio_dev != 0) {
+        std::fprintf(stderr, "host_window: audio requested=%dHz output=%dHz stereo S16\n",
+                     want.freq, got.freq);
         if (b->audio_direct) {
             b->audio_direct_rate = got.freq;
             std::fprintf(stderr,
                          "host_window: audio=direct-queue driver=%s "
-                         "device=%s format=%dHz mono S16 quantum=%u\n",
+                         "device=%s format=%dHz stereo S16 quantum=%u\n",
                          SDL_GetCurrentAudioDriver()
                              ? SDL_GetCurrentAudioDriver() : "(unknown)",
                          audio_device_name ? audio_device_name : "(default)",
@@ -1290,8 +2160,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
             b->audio_mtx = SDL_CreateMutex();
             rab_config cfg;
             rab_config_defaults(&cfg);
-            cfg.channels    = 1;
-            cfg.source_rate = 65536.0;                 // engine's standardized GBA mixer rate
+            cfg.channels    = 2;
+            cfg.source_rate = 65536.0;                 // re-tuned on the first rate-tagged block
             cfg.host_rate   = static_cast<double>(got.freq);
             cfg.target_ms   = 60.0;                     // steady cushion (matches NES)
             cfg.preroll_ms  = 250.0;                    // boot pre-roll: hide the cold-start
@@ -1301,12 +2171,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         }
     }
 
-    b->color_lut = std::make_unique<runtime::ColorLut>(resolve_color_settings(screen));
+    auto upload_order = runtime::UploadPixelOrder::Rgb24;
+    if (b->texture_format == SDL_PIXELFORMAT_ARGB8888) upload_order = runtime::UploadPixelOrder::Argb8888;
+    else if (b->texture_format == SDL_PIXELFORMAT_ABGR8888) upload_order = runtime::UploadPixelOrder::Abgr8888;
+    b->color_lut = std::make_unique<runtime::ColorLut>(resolve_color_settings(screen), upload_order);
     if (!b->color_lut->is_passthrough())
         b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3);
 
     impl_ = b;
     open_ = true;
+    g_haptic_window = this;
     return true;
 }
 
@@ -1315,17 +2189,23 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
 // (We are already inside namespace gbarecomp, so declare it unqualified.)
 uint64_t overlay_game_thread_compile_ns();
 
-void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
-    if (!open_ || !impl_ || !samples || count == 0) return;
+void HostWindow::push_audio_stereo_block(const int16_t* samples, std::size_t count,
+                                  uint32_t rate) {
+    if (!open_ || !impl_ || !samples || count == 0 || count > INT_MAX / 4 ||
+        !(rate == 32768 || rate == 65536 || rate == 131072 || rate == 262144)) return;
     auto* b = static_cast<Backend*>(impl_);
+    if (gbarecomp::capture::requested()) {
+        gbarecomp::capture::on_audio(samples, count, rate);
+        return;
+    }
     if (b->audio_dev == 0) return;
 
     // Volume (launcher setting + VolumeUp/Down hotkeys): scale into scratch
     // before the bridge. 100 = passthrough, byte-identical to before.
     if (b->volume != 100) {
-        b->volume_buf.resize(count);
+        b->volume_buf.resize(count * 2);
         const int v = b->volume;
-        for (std::size_t i = 0; i < count; ++i)
+        for (std::size_t i = 0; i < count * 2; ++i)
             b->volume_buf[i] = static_cast<int16_t>(
                 (static_cast<int32_t>(samples[i]) * v) / 100);
         samples = b->volume_buf.data();
@@ -1344,8 +2224,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
         b->audio_direct_min_bytes =
             std::min(b->audio_direct_min_bytes, queued_before);
 
-        const Uint32 bytes = static_cast<Uint32>(count * sizeof(int16_t));
-        if (SDL_QueueAudio(b->audio_dev, samples, bytes) != 0) {
+        b->audio_direct_pcm.clear();
+        if (!b->audio_direct_stream.convert(samples, count, rate,
+                                             b->audio_direct_rate, b->audio_direct_pcm)) return;
+        const Uint32 bytes = static_cast<Uint32>(b->audio_direct_pcm.size() * sizeof(int16_t));
+        if (bytes && SDL_QueueAudio(b->audio_dev, b->audio_direct_pcm.data(), bytes) != 0) {
             static bool s_reported_queue_failure = false;
             if (!s_reported_queue_failure) {
                 std::fprintf(stderr,
@@ -1361,8 +2244,9 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
             std::max(b->audio_direct_max_bytes, queued_after);
         ++b->audio_direct_pushes;
         b->audio_direct_samples += count;
+        b->audio_direct_seconds += static_cast<double>(count) / rate;
 
-        constexpr Uint32 kDirectPrerollBytes = 16384;  // 125 ms at 65536 Hz S16
+        const Uint32 kDirectPrerollBytes = b->audio_direct_rate * 4 / 8; // 125 ms, stereo S16
         if (!b->audio_direct_started &&
             queued_after >= kDirectPrerollBytes) {
             b->audio_direct_started = true;
@@ -1375,7 +2259,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
             s_direct_probe = (e && *e && *e != '0') ? 1 : 0;
         }
         if (s_direct_probe) {
-            for (std::size_t i = 0; i < count; ++i) {
+            for (std::size_t i = 0; i < count * 2; ++i) {
                 const int sample = samples[i];
                 if (sample != 0) ++b->audio_direct_probe_nonzero;
                 b->audio_direct_probe_peak =
@@ -1383,14 +2267,13 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
                 b->audio_direct_probe_square_sum +=
                     static_cast<long double>(sample) * sample;
             }
-            b->audio_direct_probe_samples += count;
+            b->audio_direct_probe_samples += count * 2;
         }
         if (s_direct_probe && (b->audio_direct_pushes % 120ULL) == 0ULL) {
             const double bytes_per_ms =
                 static_cast<double>(b->audio_direct_rate) *
-                sizeof(int16_t) / 1000.0;
-            const double audio_secs =
-                static_cast<double>(b->audio_direct_samples) / 65536.0;
+                (2 * sizeof(int16_t)) / 1000.0;
+            const double audio_secs = b->audio_direct_seconds;
             const double rms = b->audio_direct_probe_samples
                 ? std::sqrt(static_cast<double>(
                       b->audio_direct_probe_square_sum /
@@ -1421,11 +2304,37 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
     }
     if (!b->bridge_ready) return;
 
-    // Producer: append mono frames into the bridge ring. The SDL callback
+    // Re-tune the bridge to the block's true source rate. The mixer rate
+    // follows SOUNDBIAS (GbaAudio::sample_rate()), so a stream assumed to be
+    // 65.536 kHz while the guest mixes at 32.768 kHz drains the ring twice as
+    // fast as it fills and the stall concealment loops recent audio — heard as
+    // a sustained crackle. Rebuild the filter bank only when the source:host
+    // ratio class changes (downsampling needs a different cutoff); a pure
+    // upsampling change only moves cur_step, so it reuses the coefficients.
+    if (rate != 0 && rate != static_cast<uint32_t>(b->bridge.cfg.source_rate)) {
+        const bool was_down = b->bridge.cfg.source_rate > b->bridge.cfg.host_rate;
+        const bool now_down = static_cast<double>(rate) > b->bridge.cfg.host_rate;
+        SDL_LockMutex(b->audio_mtx);
+        if (was_down || now_down) {
+            rab_config cfg = b->bridge.cfg;
+            cfg.source_rate = static_cast<double>(rate);
+            rab_free(&b->bridge);
+            if (rab_init(&b->bridge, &cfg) != 0) {
+                b->bridge_ready = false;
+                SDL_UnlockMutex(b->audio_mtx);
+                return;
+            }
+        } else {
+            b->bridge.cfg.source_rate = static_cast<double>(rate);
+        }
+        SDL_UnlockMutex(b->audio_mtx);
+    }
+
+    // Producer: append interleaved stereo frames into the bridge ring. The SDL callback
     // (gba_audio_callback) drains it at the device rate with band-limited
     // resampling + a P-only fill servo — no queue underrun, no hard flush.
     SDL_LockMutex(b->audio_mtx);
-    rab_push(&b->bridge, samples, static_cast<int>(count)); // mono: count == frames
+    rab_push(&b->bridge, samples, static_cast<int>(count));
     SDL_UnlockMutex(b->audio_mtx);
 
     // ── NES-mode crackle probe (measure step) ──────────────────────────
@@ -1436,10 +2345,12 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
     if (s_probe < 0) { const char* e = std::getenv("GBARECOMP_AUDIO_PROBE"); s_probe = (e && *e && *e != '0') ? 1 : 0; }
     if (s_probe) {
         static unsigned long long s_pushes = 0, s_samples = 0;
+        static double s_seconds = 0;
         s_pushes++; s_samples += count;
+        s_seconds += static_cast<double>(count) / rate;
         if ((s_pushes % 120ULL) == 0ULL) {
             rab_stats st; rab_get_stats(&b->bridge, &st);
-            double secs = static_cast<double>(s_samples) / 65536.0;
+            double secs = s_seconds;
             double stretch_ms = st.stretch_frames * 1000.0
                               / static_cast<double>(b->bridge.cfg.host_rate);
             // Game-thread codegen time: cumulative + this-window delta. The delta
@@ -1463,25 +2374,172 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
     }
 }
 
+void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+    // Legacy callers that do not tag a rate: assume the engine default.
+    push_audio_block(samples, count, 65536u);
+}
+
+void HostWindow::push_audio_block(const int16_t* samples, std::size_t count, uint32_t rate) {
+    if (!impl_ || !samples || count == 0 || count > INT_MAX / 4) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->mono_stereo_pcm.resize(count * 2);
+    for (std::size_t i = 0; i < count; ++i)
+        b->mono_stereo_pcm[i*2] = b->mono_stereo_pcm[i*2+1] = samples[i];
+    push_audio_stereo_block(b->mono_stereo_pcm.data(), count, rate);
+}
+
+void HostWindow::reset_audio() {
+    if (!impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    if (b->audio_direct) {
+        if (b->audio_dev) { SDL_PauseAudioDevice(b->audio_dev, 1); SDL_ClearQueuedAudio(b->audio_dev); }
+        b->audio_direct_stream.reset();
+        b->audio_direct_started = false;
+    } else if (b->bridge_ready) {
+        SDL_LockMutex(b->audio_mtx);
+        const rab_config cfg = b->bridge.cfg;
+        rab_free(&b->bridge);
+        b->bridge_ready = rab_init(&b->bridge, &cfg) == 0;
+        SDL_UnlockMutex(b->audio_mtx);
+    }
+}
+
+void HostWindow::set_title(const char* title) {
+    if (!open_ || !impl_ || !title) return;
+    auto* b=static_cast<Backend*>(impl_);
+    b->title=title;
+    SDL_SetWindowTitle(b->window,title);
+}
+
+static void commit_pending_gap(Backend* b) {
+    const uint64_t gap_us = b->health_pending_gap_us;
+    if (!gap_us) return;
+    b->health_pending_gap_us = 0;
+    if (gap_us > 25000ull) ++b->health_late;
+    if (gap_us > 100000ull) {
+        ++b->health_hitches;
+        // Where it happened, so it can be matched with what the player was
+        // doing; rare by definition, capped regardless.
+        if (b->health_hitch_lines < 20) {
+            ++b->health_hitch_lines;
+            std::fprintf(stderr,
+                         "host_window: hitch %.1f ms at frame %llu, "
+                         "%.1f s into the session\n",
+                         gap_us / 1000.0,
+                         static_cast<unsigned long long>(b->health_pending_frame),
+                         static_cast<double>(b->health_pending_at - b->health_first_present) /
+                             SDL_GetPerformanceFrequency());
+        }
+    }
+    b->health_max_gap_us = std::max(b->health_max_gap_us, gap_us);
+}
+
+static void note_present_for_health(Backend* b) {
+    const Uint64 now = SDL_GetPerformanceCounter();
+    // Another present came, so the previous gap did not lead out of the
+    // foreground: count it.
+    commit_pending_gap(b);
+    uint64_t gap_us = UINT64_MAX;
+    if (b->health_prev_present) {
+        gap_us = (now - b->health_prev_present) * 1000000ull /
+                 SDL_GetPerformanceFrequency();
+        // Longer gaps are pauses (menus, state loads), not stutter.
+        if (gap_us < 2000000ull) {
+            b->health_pending_gap_us = gap_us;
+            b->health_pending_frame = b->health_frames;
+            b->health_pending_at = now;
+        }
+    }
+    if (!b->health_first_present) b->health_first_present = now;
+    if (b->bridge_ready) {
+        rab_stats st;
+        // The SDL audio callback writes these counters under this mutex.
+        SDL_LockMutex(b->audio_mtx);
+        rab_get_stats(&b->bridge, &st);
+        SDL_UnlockMutex(b->audio_mtx);
+        if (gap_us <= 100000ull) {
+            // A bridge restart (resume or source-rate change) resets counters.
+            // Never subtract a previous epoch's larger unsigned value.
+            if (st.underrun_events >= b->health_seen_underrun)
+                b->health_play_underrun += st.underrun_events - b->health_seen_underrun;
+            if (st.overflow_drops >= b->health_seen_overflow)
+                b->health_play_overflow += st.overflow_drops - b->health_seen_overflow;
+        }
+        b->health_seen_underrun = st.underrun_events;
+        b->health_seen_overflow = st.overflow_drops;
+    }
+    b->health_prev_present = now;
+    ++b->health_frames;
+}
+
+static void log_session_health(Backend* b, const char* when) {
+    // The gap before the last present led out of the foreground (or to the
+    // end): the system's transition, not the game's.
+    if (b->health_pending_gap_us > 100000ull) {
+        std::fprintf(stderr,
+                     "host_window: %.1f ms before the last frame (%s), "
+                     "not counted\n",
+                     b->health_pending_gap_us / 1000.0, when);
+    }
+    b->health_pending_gap_us = 0;
+    // Milliseconds of output played from an empty bridge, and of guest audio
+    // dropped because the bridge was full, during steady play.
+    double dry_ms = 0.0, dropped_ms = 0.0;
+    if (b->bridge_ready) {
+        dry_ms = b->health_play_underrun * 1000.0 / b->bridge.cfg.host_rate;
+        dropped_ms = b->health_play_overflow * 1000.0 / b->bridge.cfg.source_rate;
+    }
+    std::fprintf(stderr,
+                 "host_window: session_health (%s) frames=%llu late_frames=%llu "
+                 "hitches=%llu max_gap_ms=%.1f audio_dry_ms=%.1f "
+                 "audio_dropped_ms=%.1f\n",
+                 when, static_cast<unsigned long long>(b->health_frames),
+                 static_cast<unsigned long long>(b->health_late),
+                 static_cast<unsigned long long>(b->health_hitches),
+                 b->health_max_gap_us / 1000.0, dry_ms, dropped_ms);
+    std::fflush(stderr);
+}
+
 void HostWindow::close() {
     if (!impl_) { open_ = false; return; }
     auto* b = static_cast<Backend*>(impl_);
     b->cadence.dump();  // MC-WS-002: flush the cadence ring (verbose only)
     if (b->audio_dev) SDL_CloseAudioDevice(b->audio_dev);  // stops the callback first
+    log_session_health(b, "exit");
     if (b->bridge_ready) rab_free(&b->bridge);
     if (b->audio_mtx) SDL_DestroyMutex(b->audio_mtx);
     close_game_controller(b);
     if (b->device_gyro) SDL_SensorClose(b->device_gyro);
+#if defined(__ANDROID__)
+    // The process outlives a game session (a launcher Activity can keep it),
+    // but SDL's Android sensor driver binds every event queue to the ALooper
+    // of the thread that initialised the subsystem: this session's game
+    // thread, which ends with it. Quit the subsystem so the next session's
+    // open() initialises it again on its own thread. Otherwise the next
+    // session's SDL_SensorOpen/SDL_SensorClose went through the dead thread's
+    // looper and crashed in Looper::addFd / Looper::removeFd.
+    SDL_QuitSubSystem(SDL_INIT_SENSOR);
+#endif
+    if (b->haptic) SDL_HapticClose(b->haptic);
+    if (g_haptic_window == this) g_haptic_window = nullptr;
 #if defined(GBARECOMP_RUNTIME_UI)
     runtime_imgui_shutdown(b);
 #endif
-    destroy_sharp_texture(b);
-    if (b->texture)   SDL_DestroyTexture(b->texture);
+    rp_sdl2_reset_sharp(b->presentation);
+    b->hd_gpu.reset();
+    if (b->texture)   rp_sdl2_destroy(b->presentation);
     if (b->renderer)  SDL_DestroyRenderer(b->renderer);
     if (b->window)    SDL_DestroyWindow(b->window);
     delete b;
     impl_ = nullptr;
     open_ = false;
+#if defined(__ANDROID__)
+    // The process outlives the session and SDL's event queue with it. When
+    // the Activity is destroyed in the background, SDL queues SDL_QUIT then
+    // SDL_APP_TERMINATING; wait_for_foreground() returns on the first, and the
+    // second used to terminate the next session before its first frame.
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+#endif
 }
 
 bool HostWindow::set_surface_size(int base_w, int base_h) {
@@ -1491,26 +2549,25 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
                 b->linear_filter ? "linear" : "nearest");
-    SDL_Texture* replacement = SDL_CreateTexture(
-        b->renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING,
-        base_w, base_h);
-    if (!replacement) {
-        std::fprintf(stderr,
-                     "host_window: dynamic SDL_CreateTexture failed: %s\n",
-                     SDL_GetError());
+    if (!rp_sdl2_resize(b->presentation, base_w, base_h)) {
+        std::fprintf(stderr, "host_window: dynamic presentation texture: %s\n", SDL_GetError());
         return false;
     }
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(
-        replacement,
-        b->linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-#endif
-    SDL_DestroyTexture(b->texture);
-    destroy_sharp_texture(b);
-    b->texture = replacement;
+    rp_sdl2_reset_sharp(b->presentation);
+    b->texture = rp_sdl2_texture(b->presentation);
     b->base_w = base_w;
     b->base_h = base_h;
     b->expanded_view = base_w != 240 || base_h != 160;
+#if !defined(__ANDROID__)
+    // A live Display choice can cross between SDL's native logical viewport
+    // and the explicit wide destination. Reset both coordinate systems, or
+    // Native -> 16:9 draws drawable coordinates through the old 240x160 scale.
+    const bool explicit_view = b->expanded_view || b->resize_driven_view || b->integer_scale;
+    SDL_RenderSetLogicalSize(b->renderer, explicit_view ? 0 : base_w, explicit_view ? 0 : base_h);
+    if (explicit_view) SDL_RenderSetViewport(b->renderer, nullptr);
+    SDL_SetWindowResizable(b->window,
+        explicit_view || b->freely_resizable_window ? SDL_TRUE : SDL_FALSE);
+#endif
     if (b->color_lut && !b->color_lut->is_passthrough())
         b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3u);
     return true;
@@ -1546,111 +2603,264 @@ bool HostWindow::drawable_size(int* width, int* height) const {
            *width > 0 && *height > 0;
 }
 
-void HostWindow::present(const uint8_t* rgb888) {
-    if (!open_ || !impl_ || !rgb888) return;
+bool HostWindow::hd_jobs_available() {
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    if (hqx_scale()) return false; // The optional filter needs the CPU picture.
+#endif
+#if defined(GBARECOMP_GPU_HD_EXPERIMENT)
+    if (!open_ || !impl_) return false;
     auto* b = static_cast<Backend*>(impl_);
-    // Present-time color grading (opt-in). Raw is passthrough: the raw
-    // PPU frame is uploaded untouched, so verify/frame-hash are unaffected.
-    if (b->color_lut && !b->color_lut->is_passthrough() &&
-        b->graded_fb.size() == static_cast<std::size_t>(b->base_w) * b->base_h * 3u) {
-        b->color_lut->map_rgb888(rgb888, b->graded_fb.data(), b->base_w, b->base_h);
-        rgb888 = b->graded_fb.data();
+    if (!b->hd_gpu_checked) {
+        b->hd_gpu_checked = true;
+        b->hd_gpu = std::make_unique<HdGpuRenderer>();
+        if (!b->hd_gpu->initialize(b->renderer,b->texture)) b->hd_gpu.reset();
     }
-    SDL_UpdateTexture(b->texture, nullptr, rgb888, b->base_w * 3);
-    SDL_SetRenderDrawColor(b->renderer, 7, 11, 20, 255);
+    return b->hd_gpu && b->hd_gpu->available();
+#else
+    return false;
+#endif
+}
+bool HostWindow::present_hd(const gba::GbaHighResolutionFrame::DrawFrame& frame) {
+    if (!hd_jobs_available()) return false;
+    auto* b = static_cast<Backend*>(impl_);
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    b->native_frame.reset();
+#endif
+    SDL_Texture* texture = b->hd_gpu->render(frame,b->color_lut.get());
+    if (!texture) return false;
+#if SDL_VERSION_ATLEAST(2,0,12)
+    SDL_SetTextureScaleMode(texture,b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+#endif
+    b->resident_frame = texture;
+    present(nullptr,frame.width*frame.scale,frame.height*frame.scale);
+    return true;
+}
+bool HostWindow::readback_hd(std::vector<uint8_t>& rgb,unsigned& width,unsigned& height) {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<Backend*>(impl_);
+    return b->hd_gpu && b->hd_gpu->readback(rgb,width,height);
+}
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>& frame,
+                                std::vector<uint8_t>& rgb) {
+    if(!frame || !hd_jobs_available())return false;
+    auto* b=static_cast<Backend*>(impl_);
+    if(b->native_frame!=frame) {
+        if(!b->hd_gpu->render_native(*frame,nullptr))return false;
+        b->native_frame=frame;
+    }
+    return b->hd_gpu->readback_native(rgb);
+}
+bool HostWindow::present_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>& frame) {
+    if(!frame || !hd_jobs_available())return false;
+    auto* b=static_cast<Backend*>(impl_);
+    if(b->native_frame!=frame) {
+        if(!b->hd_gpu->render_native(*frame,nullptr))return false;
+        b->native_frame=frame;
+    }
+    auto* texture=b->hd_gpu->native_display(b->color_lut.get());
+    if(!texture)return false;
+#if SDL_VERSION_ATLEAST(2,0,12)
+    SDL_SetTextureScaleMode(texture,b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+#endif
+    b->resident_frame=texture;
+    present(nullptr,240,160);
+    return true;
+}
+#endif
+
+void HostWindow::present(const uint8_t* rgb888) { present(rgb888, 0, 0); }
+
+void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sampled_h) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    SDL_Texture* frame_texture = b->resident_frame;
+    b->resident_frame = nullptr;
+    if (!rgb888 && !frame_texture) return;
+    if (!sampled_w) sampled_w = unsigned(b->base_w);
+    if (!sampled_h) sampled_h = unsigned(b->base_h);
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    const unsigned hqx_factor = hqx_scale();
+    if (rgb888 && hqx_factor) {
+        if (const auto* filtered=b->hq2x.apply(rgb888,sampled_w,sampled_h,hqx_factor)) {
+            rgb888=filtered; sampled_w*=hqx_factor; sampled_h*=hqx_factor;
+        }
+    }
+#endif
+    if (!frame_texture) {
+        int texture_w = 0, texture_h = 0;
+        if (!rp_sdl2_prepare_source(b->presentation, sampled_w, sampled_h, 1,
+                                    &texture_w, &texture_h))
+            throw std::runtime_error("cannot allocate presentation texture");
+        b->texture = rp_sdl2_texture(b->presentation);
+        // Large elective scales can exceed an older GPU's texture limit. Keep the
+        // complete CPU raster and reduce only the upload, preserving logical view
+        // and guest state. Remember the successful size instead of retrying a
+        // failed allocation every frame.
+        if (unsigned(texture_w) != sampled_w || unsigned(texture_h) != sampled_h) {
+            b->presentation_upload.resize(size_t(texture_w) * texture_h * 3);
+            for (int y = 0; y < texture_h; ++y) {
+                const size_t row = size_t(uint64_t(y) * sampled_h / texture_h) * sampled_w;
+                for (int x = 0; x < texture_w; ++x)
+                    std::memcpy(b->presentation_upload.data() + (size_t(y) * texture_w + x) * 3,
+                        rgb888 + (row + uint64_t(x) * sampled_w / texture_w) * 3, 3);
+            }
+            rgb888 = b->presentation_upload.data();
+        }
+        note_present_for_health(b);
+        // Present-time color grading (opt-in). Raw is passthrough: the raw
+        // PPU frame is uploaded untouched, so verify/frame-hash are unaffected.
+        if (b->texture_format != SDL_PIXELFORMAT_RGB24) {
+            b->packed_upload.resize(size_t(texture_w) * texture_h);
+            static const runtime::ColorLut raw_lut(runtime::ColorSettings{});
+            const auto& lut = b->color_lut ? *b->color_lut : raw_lut;
+            lut.map_packed8888(rgb888, b->packed_upload.data(), texture_w, texture_h,
+                b->texture_format == SDL_PIXELFORMAT_ABGR8888);
+            rp_sdl2_upload(b->presentation, b->packed_upload.data(), texture_w * 4);
+        } else {
+            if (b->color_lut && !b->color_lut->is_passthrough()) {
+                b->graded_fb.resize(size_t(texture_w) * texture_h * 3);
+                b->color_lut->map_rgb888(rgb888, b->graded_fb.data(), texture_w, texture_h);
+                rgb888 = b->graded_fb.data();
+            }
+            rp_sdl2_upload(b->presentation, rgb888, texture_w * 3);
+        }
+        frame_texture = b->texture;
+    } else note_present_for_health(b);
+#if defined(__ANDROID__)
+    // Pure black around the game: on OLED panels (common on Android phones
+    // and handhelds such as the RG556) those pixels are then off, not a dim
+    // navy lit for hours in the same place.
+    SDL_SetRenderDrawColor(b->renderer, 0, 0, 0, 255);
+#else
+    SDL_SetRenderDrawColor(b->renderer, b->black_bars ? 0 : 7,
+                           b->black_bars ? 0 : 11, b->black_bars ? 0 : 20, 255);
+#endif
     SDL_RenderClear(b->renderer);
 #if defined(__ANDROID__)
+    if (!b->insets_from_env && g_android_insets_known.load()) {
+        b->safe_insets = {g_android_insets[0].load(), g_android_insets[1].load(),
+                          g_android_insets[2].load(), g_android_insets[3].load()};
+    }
+    if (!b->dpi_from_env) {
+        const float xdpi = g_android_dpi[0].load(), ydpi = g_android_dpi[1].load();
+        const float physical = (xdpi + ydpi) * 0.5f / 25.4f;
+        // Accept a sane panel density that agrees with the logical one to
+        // within 2x (a broken report must not shrink or balloon the UI).
+        if (xdpi > 0.0f && ydpi > 0.0f && physical >= 4.0f && physical <= 60.0f &&
+            physical >= b->logical_px_per_mm * 0.5f && physical <= b->logical_px_per_mm * 2.0f &&
+            std::fabs(physical - b->px_per_mm) > 0.05f) {
+            b->px_per_mm = physical;
+            std::fprintf(stderr,
+                         "host_window: physical density xdpi=%.1f ydpi=%.1f px_per_mm=%.2f "
+                         "(logical %.2f)\n", static_cast<double>(xdpi),
+                         static_cast<double>(ydpi), static_cast<double>(physical),
+                         static_cast<double>(b->logical_px_per_mm));
+            std::fflush(stderr);
+            b->last_drawable_w = -1;  // re-log presentation + pad geometry
+        }
+    }
+#endif
     int drawable_w = 0;
     int drawable_h = 0;
-    if (SDL_GetRendererOutputSize(
-            b->renderer, &drawable_w, &drawable_h) != 0 ||
-        drawable_w <= 0 || drawable_h <= 0) {
-        SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
+    const PresentationLayout layout =
+        current_presentation_layout(b, &drawable_w, &drawable_h);
+    const bool presentation_changed =
+        drawable_w != b->last_drawable_w || drawable_h != b->last_drawable_h ||
+        layout.x != b->last_layout.x || layout.y != b->last_layout.y ||
+        layout.width != b->last_layout.width || layout.height != b->last_layout.height;
+    if (presentation_changed) {
+        int out_w = 0, out_h = 0, win_w = 0, win_h = 0;
+        SDL_GetRendererOutputSize(b->renderer, &out_w, &out_h);
+        SDL_GetWindowSize(b->window, &win_w, &win_h);
+        SDL_Rect vp{};
+        SDL_RenderGetViewport(b->renderer, &vp);
+        std::fprintf(stderr,
+                     "host_window: presentation drawable=%dx%d output=%dx%d window=%dx%d "
+                     "viewport=%d,%d %dx%d logical=%dx%d layout=%d,%d %dx%d\n",
+                     drawable_w, drawable_h, out_w, out_h, win_w, win_h, vp.x, vp.y,
+                     vp.w, vp.h, b->base_w, b->base_h, layout.x, layout.y,
+                     layout.width, layout.height);
+        std::fflush(stderr);
     }
-    // Reserve roughly one fifth of the display on each side. Prefer an exact
-    // integer multiple so pixel art stays crisp and symmetric.
-    const int width_limited_scale =
-        static_cast<int>((drawable_w * 0.62f) / b->base_w);
-    const int height_limited_scale =
-        static_cast<int>((drawable_h * 0.90f) / b->base_h);
-    const int integer_scale =
-        std::max(1, std::min(width_limited_scale, height_limited_scale));
-    int game_w = b->base_w * integer_scale;
-    int game_h = b->base_h * integer_scale;
-    if (game_w > drawable_w || game_h > drawable_h) {
-        const float scale = std::min(
-            static_cast<float>(drawable_w) / b->base_w,
-            static_cast<float>(drawable_h) / b->base_h);
-        game_w = std::max(1, static_cast<int>(b->base_w * scale));
-        game_h = std::max(1, static_cast<int>(b->base_h * scale));
+    b->last_drawable_w = drawable_w;
+    b->last_drawable_h = drawable_h;
+    b->last_layout = layout;
+    if (presentation_changed && b->touch_controls) {
+        // Drawable-pixel pad geometry, so device validation can press pad
+        // buttons without hard-coding a layout (tools/validate-*.ps1).
+        const PadLayout p = compute_pad_layout(b);
+        std::fprintf(stderr,
+                     "host_window: pad insets=%d,%d,%d,%d dpad=%.0f,%.0f r=%.0f "
+                     "a=%.0f,%.0f b=%.0f,%.0f r=%.0f select=%.0f,%.0f start=%.0f,%.0f\n",
+                     b->safe_insets.left, b->safe_insets.top, b->safe_insets.right,
+                     b->safe_insets.bottom, p.dpad.x, p.dpad.y, p.dpad.r, p.a.x, p.a.y,
+                     p.b.x, p.b.y, p.a.r, p.select.x + p.select.w * 0.5f,
+                     p.select.y + p.select.h * 0.5f, p.start.x + p.start.w * 0.5f,
+                     p.start.y + p.start.h * 0.5f);
+        std::fflush(stderr);
     }
-    const SDL_Rect destination{
-        (drawable_w - game_w) / 2,
-        (drawable_h - game_h) / 2,
-        game_w,
-        game_h};
-    SDL_RenderCopy(b->renderer, b->texture, nullptr, &destination);
+    if (touch_input_enabled(b)) publish_touch_presentation(b);
+#if defined(__ANDROID__)
+    const SDL_Rect destination{layout.x, layout.y, layout.width, layout.height};
+    SDL_RenderCopy(b->renderer, frame_texture, nullptr, &destination);
 #else
-    if (!b->expanded_view && !b->resize_driven_view) {
-        SDL_RenderCopy(b->renderer, b->texture, nullptr, nullptr);
+    if (!b->expanded_view && !b->resize_driven_view && !b->integer_scale) {
+        SDL_RenderCopy(b->renderer, frame_texture, nullptr, nullptr);
     } else {
-        int drawable_w = 0;
-        int drawable_h = 0;
-        // Preserve the established renderer-output path for fixed-width
-        // extended views (including MMZ). Resize-driven view uses the same
-        // live client dimensions that selected its logical width, so the
-        // texture and destination cannot disagree on backends whose renderer
-        // output stays pinned to the original streaming target.
-        if (b->resize_driven_view) {
-            SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
-        } else if (SDL_GetRendererOutputSize(
-                       b->renderer, &drawable_w, &drawable_h) != 0) {
-            SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
-        }
-        const PresentationLayout layout = compute_presentation_layout(
-            drawable_w, drawable_h, b->base_w, b->base_h);
         if (layout.width > 0 && layout.height > 0) {
             const SDL_Rect destination = {
                 layout.x, layout.y, layout.width, layout.height};
-            bool sharp_presented = false;
-            const int sharp_factor = b->sharp_filter
-                ? compute_sharp_prescale_factor(
-                      layout, b->base_w, b->base_h)
-                : 0;
-            if (sharp_factor > 0 &&
-                ensure_sharp_texture(b, sharp_factor) &&
-                SDL_SetRenderTarget(b->renderer, b->sharp_texture) == 0) {
-                const bool prescaled =
-                    SDL_RenderCopy(
-                        b->renderer, b->texture, nullptr, nullptr) == 0;
-                const bool restored =
-                    SDL_SetRenderTarget(b->renderer, nullptr) == 0;
-                if (prescaled && restored) {
-                    sharp_presented =
-                        SDL_RenderCopy(
-                            b->renderer, b->sharp_texture, nullptr,
-                            &destination) == 0;
-                }
-            }
-            if (!sharp_presented) {
-                // Exact integer scales and unsupported render-target backends
-                // retain the crisp nearest path.
-                SDL_SetRenderTarget(b->renderer, nullptr);
-                SDL_RenderCopy(
-                    b->renderer, b->texture, nullptr, &destination);
-            }
+            const int sharp_factor = b->sharp_filter && sampled_w == unsigned(b->base_w) && sampled_h == unsigned(b->base_h)
+                ? compute_sharp_prescale_factor(layout, b->base_w, b->base_h) : 0;
+            rp_sdl2_copy(b->presentation, frame_texture, nullptr, &destination,
+                         b->base_w, b->base_h, sharp_factor);
         }
     }
 #endif
-    render_touch_controls(b);
-#if defined(GBARECOMP_RUNTIME_UI)
-    runtime_imgui_render(b);
-#endif
+    // Present-time CRT-style bands never alter the guest framebuffer or HD
+    // readback. At less than 2x there is no room for a dark half-scanline.
+    if (b->scanlines && b->scanline_strength > 0 && layout.height >= b->base_h * 2) {
+        int logical_w = 0, logical_h = 0;
+        SDL_RenderGetLogicalSize(b->renderer, &logical_w, &logical_h);
+        SDL_RenderSetLogicalSize(b->renderer, 0, 0);
+        SDL_RenderSetViewport(b->renderer, nullptr);
+        SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(b->renderer, 0, 0, 0,
+            static_cast<Uint8>(b->scanline_strength * 255 / 100));
+        for (int y = 0; y < b->base_h; ++y) {
+            const int top = layout.y + (2 * y + 1) * layout.height / (2 * b->base_h);
+            const int bottom = layout.y + (y + 1) * layout.height / b->base_h;
+            const SDL_Rect band{layout.x, top, layout.width, bottom - top};
+            SDL_RenderFillRect(b->renderer, &band);
+        }
+        SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
+        SDL_RenderSetLogicalSize(b->renderer, logical_w, logical_h);
+    }
+    if (!gbarecomp::capture::requested()) render_host_layers(b);
+    // Unattended capture: read back exactly what a window of this size shows.
+    const bool cap_frame = gbarecomp::capture::requested();
+    if (cap_frame) {
+        std::vector<uint8_t> rgb;
+        int ow = 0, oh = 0;
+        if (gbarecomp::capture::want_readback() &&
+            SDL_GetRendererOutputSize(b->renderer, &ow, &oh) == 0 && ow > 0 && oh > 0) {
+            rgb.resize(std::size_t(ow) * std::size_t(oh) * 3u);
+            if (SDL_RenderReadPixels(b->renderer, nullptr, SDL_PIXELFORMAT_RGB24, rgb.data(),
+                                     ow * 3) != 0)
+                rgb.clear();
+        }
+        gbarecomp::capture::on_frame(rgb.empty() ? nullptr : rgb.data(), ow, oh);
+    }
     // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
-    // and stamp the DWM refresh counter into the always-on cadence ring.
-    const uint64_t cad_qpc0 = SDL_GetPerformanceCounter();
-    SDL_RenderPresent(b->renderer);
-    b->cadence.record(cad_qpc0, SDL_GetPerformanceCounter(), b->fullscreen);
+    // and stamp the DWM refresh counter into the cadence ring.
+    if (b->cadence.active()) {
+        const uint64_t cad_qpc0 = SDL_GetPerformanceCounter();
+        SDL_RenderPresent(b->renderer);
+        b->cadence.record(cad_qpc0, SDL_GetPerformanceCounter(), b->fullscreen);
+    } else {
+        SDL_RenderPresent(b->renderer);
+    }
 
     // FPS readout (DisplayPerf hotkey): presents/sec, refreshed twice a
     // second in the title bar; the base title is restored when toggled off.
@@ -1660,9 +2870,9 @@ void HostWindow::present(const uint8_t* rgb888) {
         if (b->fps_window_start == 0) b->fps_window_start = now;
         const Uint32 span = now - b->fps_window_start;
         if (span >= 500) {
+            b->fps_value = b->fps_presents * 1000.0 / span;
             char buf[192];
-            std::snprintf(buf, sizeof(buf), "%s — %.1f fps", b->title.c_str(),
-                          b->fps_presents * 1000.0 / span);
+            std::snprintf(buf, sizeof(buf), "%s — %.1f fps", b->title.c_str(), b->fps_value);
             SDL_SetWindowTitle(b->window, buf);
             b->fps_window_start = now;
             b->fps_presents = 0;
@@ -1672,16 +2882,23 @@ void HostWindow::present(const uint8_t* rgb888) {
 
 void HostWindow::load_input_config(const char* dir,
                                    bool assist_tools_default,
-                                   int fast_forward_multiplier_default) {
+                                   int fast_forward_multiplier_default,
+                                   const char* config_filename,
+                                   const char* keybinds_filename) {
     if (!open_ || !impl_ || !dir) return;
     auto* b = static_cast<Backend*>(impl_);
     b->assist_tools = assist_tools_default;
     b->assist_fast_forward_multiplier = std::clamp(
         fast_forward_multiplier_default, 2, 10);
-    const std::string base = std::string(dir) + "/";
+    const std::string config_path=(std::filesystem::path(dir)/(config_filename&&config_filename[0]?config_filename:"config.ini")).string();
+    b->launcher_config_path = config_path;
+    const std::string keybinds_path=(std::filesystem::path(dir)/(keybinds_filename&&keybinds_filename[0]?keybinds_filename:"keybinds.ini")).string();
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+    b->input_config_dir=dir;load_controller_bindings(b);
+#endif
 
     // keybinds.ini [player1] (recomp-ui generic format, scancode names).
-    ini_scan_section((base + "keybinds.ini").c_str(), "player1",
+    ini_scan_section(keybinds_path.c_str(), "player1",
                      [b](const char* key, const char* val) {
         for (const auto& bk : kBindKeys) {
             if (SDL_strcasecmp(key, bk.name) != 0) continue;
@@ -1692,7 +2909,7 @@ void HostWindow::load_input_config(const char* dir,
     });
 
     // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
-    ini_scan_section((base + "config.ini").c_str(), "KeyMap",
+    ini_scan_section(config_path.c_str(), "KeyMap",
                      [b](const char* key, const char* val) {
         for (int h = 0; h < HK_COUNT; ++h) {
             if (SDL_strcasecmp(key, kHotkeyNames[h]) != 0) continue;
@@ -1705,7 +2922,7 @@ void HostWindow::load_input_config(const char* dir,
     // scancodes; controller values use recomp-ui's portable button/axis
     // encoding. Keeping these in [Launcher] lets the pre-boot menu and the
     // runtime share one configuration file.
-    ini_scan_section((base + "config.ini").c_str(), "Launcher",
+    ini_scan_section(config_path.c_str(), "Launcher",
                      [b](const char* key, const char* val) {
         if (SDL_strcasecmp(key, "assist_tools") == 0)
             b->assist_tools = std::atoi(val) != 0;
@@ -1720,7 +2937,19 @@ void HostWindow::load_input_config(const char* dir,
             b->assist_pad[0] = std::atoi(val);
         else if (SDL_strcasecmp(key, "assist_fast_pad") == 0)
             b->assist_pad[1] = std::atoi(val);
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+        else if(SDL_strcasecmp(key,"player_guid")==0) b->preferred_pad_guid=val;
+#endif
     });
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+    if(!b->preferred_pad_guid.empty() && b->controller) {
+        char guid[40];SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(
+            SDL_GameControllerGetJoystick(b->controller)),guid,sizeof(guid));
+        if(b->preferred_pad_guid!=guid) close_game_controller(b);
+    }
+    if(!b->controller) for(int i=0;i<SDL_NumJoysticks();++i)
+        if(open_game_controller(b,i))break;
+#endif
 }
 
 bool HostWindow::assist_tools_enabled() const {
@@ -1805,17 +3034,51 @@ void HostWindow::set_linear_filter(bool enabled) {
     auto* b = static_cast<Backend*>(impl_);
     if (enabled && b->sharp_filter) {
         b->sharp_filter = false;
-        destroy_sharp_texture(b);
+        rp_sdl2_reset_sharp(b->presentation);
     }
     b->linear_filter = enabled;
 #if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(b->texture,
-        enabled ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    rp_sdl2_set_linear(b->presentation, enabled && !b->integer_scale);
 #endif
 }
 
 bool HostWindow::linear_filter() const {
     return open_ && impl_ && static_cast<const Backend*>(impl_)->linear_filter;
+}
+
+void HostWindow::set_integer_scale(bool enabled) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->integer_scale = enabled;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+    rp_sdl2_set_linear(b->presentation, b->linear_filter && !enabled);
+#endif
+    save_presentation_settings(b->launcher_config_path, b->integer_scale, b->scanlines, b->scanline_strength);
+#if !defined(__ANDROID__)
+    const bool explicit_view = b->expanded_view || b->resize_driven_view || enabled;
+    SDL_RenderSetLogicalSize(b->renderer, explicit_view ? 0 : b->base_w, explicit_view ? 0 : b->base_h);
+    SDL_RenderSetViewport(b->renderer, nullptr);
+#endif
+}
+
+bool HostWindow::integer_scale() const {
+    return open_ && impl_ && static_cast<const Backend*>(impl_)->integer_scale;
+}
+
+void HostWindow::set_scanlines(bool enabled, int strength_pct) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->scanlines = enabled;
+    b->scanline_strength = std::clamp(strength_pct, 0, 100);
+    save_presentation_settings(b->launcher_config_path, b->integer_scale, b->scanlines, b->scanline_strength);
+}
+
+bool HostWindow::scanlines() const {
+    return open_ && impl_ && static_cast<const Backend*>(impl_)->scanlines;
+}
+
+int HostWindow::scanline_strength() const {
+    return open_ && impl_ ? static_cast<const Backend*>(impl_)->scanline_strength : 35;
 }
 
 void HostWindow::set_audio_enabled(bool enabled) {
@@ -1834,6 +3097,11 @@ void HostWindow::set_resize_driven_view(bool enabled) {
     if (!open_ || !impl_) return;
     auto* b = static_cast<Backend*>(impl_);
     b->resize_driven_view = enabled;
+#if !defined(__ANDROID__)
+    const bool explicit_view = b->expanded_view || enabled || b->integer_scale;
+    SDL_RenderSetLogicalSize(b->renderer, explicit_view ? 0 : b->base_w, explicit_view ? 0 : b->base_h);
+    if (explicit_view) SDL_RenderSetViewport(b->renderer, nullptr);
+#endif
     SDL_SetWindowResizable(
         b->window,
         enabled || b->expanded_view || b->freely_resizable_window
@@ -1847,6 +3115,212 @@ void HostWindow::set_runtime_ui(RecompRuntimeUi* ui) {
 }
 #endif
 
+void HostWindow::configure_touch(bool policy, std::uint32_t claims,
+                                 int pad_default, bool emulate_touch) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->touch_policy = policy;
+    b->touch_claims = claims;
+    b->touch_emulation = emulate_touch;
+    if (emulate_touch) {
+        // SDL then reports the left mouse button as a touch finger
+        // (touchId SDL_MOUSE_TOUCHID), exercising the real finger path.
+        SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "1");
+#if !defined(__ANDROID__)
+        // A desktop session that asks for touch emulation also gets the pad
+        // capability so its toggle and layouts can be validated.
+        b->touch_controls = true;
+#endif
+    }
+    if (!b->pad_choice_saved) {
+        const bool platform_default =
+#if defined(__ANDROID__)
+            true;
+#else
+            false;
+#endif
+        b->pad_visible = b->touch_controls &&
+            (pad_default < 0 ? platform_default : pad_default != 0);
+    }
+    TouchHub& hub = TouchHub::instance();
+    hub.set_claims(policy ? claims : 0);
+    // A game that owns long-press gets a snappier threshold; the engine's own
+    // settings long-press keeps its historical, deliberately slow 650 ms.
+    const bool game_long_press = policy && (claims & kTouchClaimLongPress);
+    hub.set_timing(350, game_long_press ? 450 : 650);
+    std::fprintf(stderr,
+                 "host_window: touch policy=%s claims=0x%x pad=%s(%s) "
+                 "emulation=%s px_per_mm=%.2f insets=%d,%d,%d,%d\n",
+                 policy ? "game" : "none", static_cast<unsigned>(claims),
+                 b->pad_visible ? "visible" : "hidden",
+                 b->pad_choice_saved ? "saved" : "default",
+                 emulate_touch ? "on" : "off", static_cast<double>(b->px_per_mm),
+                 b->safe_insets.left, b->safe_insets.top, b->safe_insets.right,
+                 b->safe_insets.bottom);
+    std::fflush(stderr);
+}
+
+void HostWindow::set_touch_config_dir(const char* dir) {
+    if (!open_ || !impl_ || !dir) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->touch_config_dir = dir;
+    ini_scan_section((b->touch_config_dir + "/config.ini").c_str(), "Touch",
+                     [b](const char* key, const char* val) {
+        if (SDL_strcasecmp(key, "pad_visible") == 0) {
+            b->pad_visible = b->touch_controls && std::atoi(val) != 0;
+            b->pad_choice_saved = true;
+        } else if (SDL_strcasecmp(key, "toggle_x") == 0) {
+            b->toggle_fx = std::clamp(static_cast<float>(std::atof(val)), 0.0f, 1.0f);
+            b->toggle_pos_saved = true;
+        } else if (SDL_strcasecmp(key, "toggle_y") == 0) {
+            b->toggle_fy = std::clamp(static_cast<float>(std::atof(val)), 0.0f, 1.0f);
+            b->toggle_pos_saved = true;
+        }
+    });
+    ini_scan_section((b->touch_config_dir + "/config.ini").c_str(), "Audio",
+                     [b](const char* key, const char* val) {
+        if (SDL_strcasecmp(key, "enhanced") == 0) {
+            b->audio_enhanced = std::atoi(val) != 0;
+            b->audio_enhanced_saved = true;
+        }
+    });
+}
+
+bool HostWindow::saved_audio_enhanced(bool& enabled) const {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<const Backend*>(impl_);
+    if (!b->audio_enhanced_saved) return false;
+    enabled = b->audio_enhanced;
+    return true;
+}
+
+void HostWindow::save_audio_enhanced(bool enabled) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->audio_enhanced = enabled;
+    b->audio_enhanced_saved = true;
+    save_touch_config(b);
+}
+
+bool HostWindow::touch_controls_available() const {
+    return open_ && impl_ && static_cast<const Backend*>(impl_)->touch_controls;
+}
+
+bool HostWindow::touch_pad_visible() const {
+    if (!open_ || !impl_) return false;
+    return static_cast<const Backend*>(impl_)->pad_visible;
+}
+
+void HostWindow::set_touch_pad_visible(bool visible) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    visible = visible && b->touch_controls;
+    if (b->pad_visible == visible && b->pad_choice_saved) return;
+    b->pad_visible = visible;
+    b->pad_choice_saved = true;
+    // Any finger currently on a pad button is released with the pad.
+    for (auto& t : b->touches)
+        if (t.active && t.pad) t.buttons = 0;
+    save_touch_config(b);
+    std::fprintf(stderr, "host_window: touch pad %s\n", visible ? "shown" : "hidden");
+    std::fflush(stderr);
+}
+
+void HostWindow::set_view_margins(std::uint32_t left, std::uint32_t right,
+                                  std::uint32_t top, std::uint32_t bottom) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->margin_left = left;
+    b->margin_right = right;
+    b->margin_top = top;
+    b->margin_bottom = bottom;
+}
+
+void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
+    if (!open_ || !impl_) return;
+    static_cast<Backend*>(impl_)->host_overlay = overlay;
+}
+
+float HostWindow::px_per_mm() const {
+    if (!open_ || !impl_) return 96.0f / 25.4f;
+    return static_cast<const Backend*>(impl_)->px_per_mm;
+}
+
+void HostWindow::set_presentation_anchor_top(bool anchor_top) {
+    if (!open_ || !impl_) return;
+    static_cast<Backend*>(impl_)->anchor_top = anchor_top;
+}
+
+void HostWindow::set_scene_presentation(bool anchor_top, bool black_bars) {
+    set_presentation_anchor_top(anchor_top);
+    if (open_ && impl_) static_cast<Backend*>(impl_)->black_bars = black_bars;
+}
+
+bool HostWindow::wait_for_foreground() {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<Backend*>(impl_);
+    std::fprintf(stderr, "host_window: background — emulation suspended\n");
+    log_session_health(b, "background");
+    if (b->audio_dev) SDL_PauseAudioDevice(b->audio_dev, 1);
+    TouchHub::instance().cancel_all(touch_clock_ms());
+    clear_touches(b);
+    bool resumed = false;
+    SDL_Event e;
+    while (SDL_WaitEvent(&e)) {
+        if (e.type == SDL_QUIT || e.type == SDL_APP_TERMINATING) break;
+        if (e.type == SDL_APP_DIDENTERFOREGROUND) {
+            resumed = true;
+            break;
+        }
+    }
+    b->backgrounded = false;
+    b->health_prev_present = 0;  // the time away is not a stall
+    if (resumed && b->audio_dev) {
+        reset_audio();
+        if (b->audio_direct) {
+            // Rebuild the cushion rather than replaying a stale queue.
+            SDL_ClearQueuedAudio(b->audio_dev);
+            b->audio_direct_started = false;
+        } else {
+            SDL_PauseAudioDevice(b->audio_dev, 0);
+        }
+    }
+    std::fprintf(stderr, "host_window: %s\n",
+                 resumed ? "foreground — emulation resumed" : "terminated while suspended");
+    std::fflush(stderr);
+    return resumed;
+}
+
+void HostWindow::haptic_pulse(int duration_ms, float strength) {
+    if (!open_ || !impl_ || duration_ms <= 0) return;
+    auto* b = static_cast<Backend*>(impl_);
+    if (!b->haptic_tried) {
+        b->haptic_tried = true;
+        if (SDL_WasInit(SDL_INIT_HAPTIC) == 0) SDL_InitSubSystem(SDL_INIT_HAPTIC);
+        if (SDL_NumHaptics() > 0) {
+            b->haptic = SDL_HapticOpen(0);
+            if (b->haptic && SDL_HapticRumbleInit(b->haptic) != 0) {
+                SDL_HapticClose(b->haptic);
+                b->haptic = nullptr;
+            }
+        }
+        std::fprintf(stderr, "host_window: haptics %s\n",
+                     b->haptic ? "available" : "unavailable");
+        std::fflush(stderr);
+    }
+    if (b->haptic)
+        SDL_HapticRumblePlay(b->haptic, std::clamp(strength, 0.0f, 1.0f),
+                             static_cast<Uint32>(duration_ms));
+}
+
+void host_haptic_pulse(int duration_ms, float strength) {
+    if (g_haptic_window) g_haptic_window->haptic_pulse(duration_ms, strength);
+}
+
+void host_request_settings_menu() {
+    g_settings_menu_requested.store(true);
+}
+
 void HostWindow::set_fps_readout(bool on) {
     if (!open_ || !impl_) return;
     auto* b = static_cast<Backend*>(impl_);
@@ -1854,6 +3328,7 @@ void HostWindow::set_fps_readout(bool on) {
     b->fps_readout = on;
     b->fps_window_start = 0;
     b->fps_presents = 0;
+    b->fps_value = 0.0;
     if (!on) SDL_SetWindowTitle(b->window, b->title.c_str());
 }
 
@@ -1874,6 +3349,15 @@ HostWindow::Events HostWindow::pump() {
 
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+#if SDL_VERSION_ATLEAST(2,0,4)
+        if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
+            if (b->hd_gpu) b->hd_gpu->reset(e.type == SDL_RENDER_DEVICE_RESET);
+            b->hd_gpu.reset(); b->hd_gpu_checked = false; b->resident_frame = nullptr;
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+            b->native_frame.reset();
+#endif
+        }
+#endif
 #if defined(GBARECOMP_RUNTIME_UI)
         const bool finger_event =
             e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION ||
@@ -1905,9 +3389,18 @@ HostWindow::Events HostWindow::pump() {
             ImGui::SetCurrentContext(b->runtime_imgui_context);
             ImGui_ImplSDL2_ProcessEvent(&e);
         }
-        if (runtime_ui_event(b->runtime_ui, e)) continue;
+        if (runtime_ui_event(b, e)) continue;
 #endif
         if (e.type == SDL_QUIT) {
+            ev.quit = true;
+        } else if (e.type == SDL_APP_WILLENTERBACKGROUND ||
+                   e.type == SDL_APP_DIDENTERBACKGROUND) {
+            if (!b->backgrounded) {
+                b->backgrounded = true;
+                ev.enter_background = true;
+            }
+        } else if (e.type == SDL_APP_TERMINATING) {
+            ev.terminating = true;
             ev.quit = true;
         } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
             if (!b->controller) open_game_controller(b, e.cdevice.which);
@@ -1923,7 +3416,7 @@ HostWindow::Events HostWindow::pump() {
         } else if (e.type == SDL_FINGERDOWN ||
                    e.type == SDL_FINGERMOTION ||
                    e.type == SDL_FINGERUP) {
-            if (!b->touch_controls) continue;
+            if (!touch_input_enabled(b)) continue;
 #if defined(GBARECOMP_RUNTIME_UI)
             if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui)) {
                 if (e.type == SDL_FINGERUP) {
@@ -1933,24 +3426,121 @@ HostWindow::Events HostWindow::pump() {
                 continue;
             }
 #endif
+            // SDL reports window-normalized coordinates; convert into the
+            // drawable space the last present laid the game out in.
+            const float px = e.tfinger.x * static_cast<float>(b->last_drawable_w);
+            const float py = e.tfinger.y * static_cast<float>(b->last_drawable_h);
+            const TouchSource source = e.tfinger.touchId == SDL_MOUSE_TOUCHID
+                ? TouchSource::Mouse : TouchSource::Finger;
+            auto route = [&](TouchPhase phase) {
+                TouchEvent te;
+                te.t_ms = touch_clock_ms();
+                te.pointer = static_cast<std::int32_t>(e.tfinger.fingerId & 0x7FFFFFFF);
+                te.phase = phase;
+                te.source = source;
+                te.drawable_x = px;
+                te.drawable_y = py;
+                te.in_view = presentation_point_to_logical(
+                    b->last_layout, b->base_w, b->base_h, px, py,
+                    &te.view_x, &te.view_y);
+                TouchHub::instance().submit(te);
+            };
+            const PadLayout pad = compute_pad_layout(b);
             if (e.type == SDL_FINGERDOWN) {
                 if (auto* touch = allocate_touch(b, e.tfinger.fingerId)) {
-                    touch->x = touch->start_x = e.tfinger.x;
-                    touch->y = touch->start_y = e.tfinger.y;
-                    touch->started_at = SDL_GetTicks();
-                    touch->buttons = touch_buttons_at(touch->x, touch->y);
-                    touch->long_press_candidate = touch->buttons == 0;
+                    touch->x = touch->start_x = px;
+                    touch->y = touch->start_y = py;
+                    const uint16_t buttons =
+                        (b->pad_visible && b->touch_controls)
+                            ? pad_buttons_at(pad, px, py, b->px_per_mm) : 0;
+#if defined(GBARECOMP_RUNTIME_UI)
+                    if (menu_button_available(b) && pad.menu.contains(px, py)) {
+                        // This finger belongs to Settings, never to the guest.
+                        // The established menu handoff also consumes its Up.
+                        open_runtime_menu_from_touch(b);
+                        continue;
+                    }
+#endif
+                    // The toggle wins over the pad so it can never be buried
+                    // under a button (it is small and player-movable).
+                    if (pad_toggle_available(b) &&
+                        pad.toggle.contains(px, py, 2.0f * b->px_per_mm)) {
+                        touch->toggle = true;
+                        touch->grab_dx = pad.toggle.x + pad.toggle.w * 0.5f - px;
+                        touch->grab_dy = pad.toggle.y + pad.toggle.h * 0.5f - py;
+                    } else if (buttons) {
+                        touch->pad = true;
+                        touch->buttons = buttons;
+                    } else {
+                        touch->routed = true;
+                        route(TouchPhase::Down);
+                    }
                 }
             } else if (auto* touch = find_touch(b, e.tfinger.fingerId)) {
-                touch->x = e.tfinger.x;
-                touch->y = e.tfinger.y;
-                touch->buttons = touch_buttons_at(touch->x, touch->y);
-                const float dx = touch->x - touch->start_x;
-                const float dy = touch->y - touch->start_y;
-                if (touch->buttons != 0 || dx * dx + dy * dy > 0.000625f)
-                    touch->long_press_candidate = false;
+                touch->x = px;
+                touch->y = py;
+                if (touch->pad) {
+                    // Sliding between pad buttons follows the finger.
+                    touch->buttons = b->pad_visible && b->touch_controls
+                        ? pad_buttons_at(pad, px, py, b->px_per_mm) : 0;
+                } else if (touch->routed) {
+                    route(e.type == SDL_FINGERUP ? TouchPhase::Up : TouchPhase::Move);
+                } else if (touch->toggle) {
+                    // Drag beyond the tap slop repositions the toggle; a tap
+                    // shows/hides the pad.
+                    const float slop = 2.5f * b->px_per_mm;
+                    const float mx = px - touch->start_x, my = py - touch->start_y;
+                    if (!touch->toggle_dragging && mx * mx + my * my > slop * slop)
+                        touch->toggle_dragging = true;
+                    if (touch->toggle_dragging) {
+                        const auto& in = b->safe_insets;
+                        const float l = static_cast<float>(in.left);
+                        const float t = static_cast<float>(in.top);
+                        const float w = std::max(1.0f, b->last_drawable_w - l - in.right);
+                        const float h = std::max(1.0f, b->last_drawable_h - t - in.bottom);
+                        b->toggle_fx = std::clamp((px + touch->grab_dx - l) / w, 0.0f, 1.0f);
+                        b->toggle_fy = std::clamp((py + touch->grab_dy - t) / h, 0.0f, 1.0f);
+                        b->toggle_pos_saved = true;
+                        if (e.type == SDL_FINGERUP) save_touch_config(b);
+                    } else if (e.type == SDL_FINGERUP &&
+                               pad.toggle.contains(px, py, 2.0f * b->px_per_mm)) {
+                        set_touch_pad_visible(!b->pad_visible);
+                    }
+                }
                 if (e.type == SDL_FINGERUP) *touch = {};
             }
+        } else if (e.type == SDL_MOUSEBUTTONDOWN && b->touch_emulation &&
+                   e.button.which != SDL_TOUCH_MOUSEID &&
+                   (e.button.button == SDL_BUTTON_RIGHT ||
+                    e.button.button == SDL_BUTTON_MIDDLE)) {
+            // Desktop stand-ins for multi-finger taps.
+            Gesture g;
+            g.kind = e.button.button == SDL_BUTTON_RIGHT
+                ? GestureKind::TwoFingerTap : GestureKind::ThreeFingerTap;
+            g.fingers = e.button.button == SDL_BUTTON_RIGHT ? 2 : 3;
+            g.t_ms = touch_clock_ms();
+            g.source = TouchSource::Mouse;
+            int wx = 0, wy = 0;
+            SDL_GetWindowSize(b->window, &wx, &wy);
+            g.drawable_x = g.start_drawable_x = wx > 0
+                ? e.button.x * static_cast<float>(b->last_drawable_w) / wx : 0.0f;
+            g.drawable_y = g.start_drawable_y = wy > 0
+                ? e.button.y * static_cast<float>(b->last_drawable_h) / wy : 0.0f;
+            g.start_in_view = presentation_point_to_logical(
+                b->last_layout, b->base_w, b->base_h, g.drawable_x, g.drawable_y,
+                &g.view_x, &g.view_y);
+            g.start_view_x = g.view_x;
+            g.start_view_y = g.view_y;
+            TouchHub::instance().submit_gesture(g);
+        } else if (e.type == SDL_KEYDOWN && e.key.repeat == 0 &&
+                   (e.key.keysym.sym == SDLK_AC_BACK ||
+                    (b->touch_emulation && e.key.keysym.sym == SDLK_BACKSPACE))) {
+            // Platform Back. Games that claim it receive a Back gesture;
+            // otherwise the engine opens the runtime settings menu.
+            Gesture g;
+            g.kind = GestureKind::Back;
+            g.t_ms = touch_clock_ms();
+            TouchHub::instance().submit_gesture(g);
         } else if (e.type == SDL_KEYDOWN && e.key.repeat == 0) {
             // Edge-triggered hotkeys (ignore key-repeat). F1..F9 are
             // save-state slots: plain = load, Shift = save. SDL's F1..F12
@@ -1988,30 +3578,27 @@ HostWindow::Events HostWindow::pump() {
         }
     }
 
+    // Gesture timers (long press) run on the host clock between drains so the
+    // engine-owned actions below fire while the finger is still held.
+    if (touch_input_enabled(b)) {
+        TouchHub& hub = TouchHub::instance();
+        hub.advance(touch_clock_ms());
+        const std::vector<Gesture> actions = hub.take_host_actions();
 #if defined(GBARECOMP_RUNTIME_UI)
-    if (b->touch_controls && b->runtime_ui &&
-        !recomp_runtime_ui_is_open(b->runtime_ui)) {
-        const Uint32 now = SDL_GetTicks();
-        for (auto& touch : b->touches) {
-            if (!touch.active || !touch.long_press_candidate ||
-                now - touch.started_at < 650) {
-                continue;
-            }
-            int active_fingers = 0;
-            for (const auto& active_touch : b->touches)
-                if (active_touch.active) ++active_fingers;
-            recomp_runtime_ui_open(b->runtime_ui);
-            b->runtime_ui_suppressed_touch_releases =
-                std::max(1, active_fingers);
-            b->runtime_ui_suppress_touch_until = 0;
-            if (b->runtime_imgui_ready) {
-                ImGui::SetCurrentContext(b->runtime_imgui_context);
-                ImGui::GetIO().ClearInputMouse();
-            }
-            clear_touches(b);
-            break;
-        }
+        // Unclaimed long press, three-finger tap and unclaimed Back all open
+        // the runtime settings menu.
+        if (!actions.empty()) open_runtime_menu_from_touch(b);
+#else
+        (void)actions;
+#endif
     }
+    if (g_settings_menu_requested.exchange(false)) {
+#if defined(GBARECOMP_RUNTIME_UI)
+        open_runtime_menu_from_touch(b);
+#endif
+    }
+#if defined(GBARECOMP_RUNTIME_UI)
+    runtime_ui_repeat(b);
 #endif
 
     // Build the GBA KEYINPUT value from current keyboard state via the
@@ -2028,6 +3615,19 @@ HostWindow::Events HostWindow::pump() {
     // inputs. Keyboard and controller are additive so either can be used at
     // any time, including while testing motion.
     if (b->controller && SDL_GameControllerGetAttached(b->controller)) {
+#if defined(GBARECOMP_GBA_PAD_BINDS)
+        /* Older UI pins supply ten sources; newer pins append ten alternate
+         * sources. Rebuild KEYINPUT from all held sources on every poll. */
+        for(int i=0;i<kRuiGbaPadSpec.count && i<20;++i) {
+            bool pressed=b->pad_buttons[i]>=0 && SDL_GameControllerGetButton(
+                b->controller,(SDL_GameControllerButton)b->pad_buttons[i]);
+            if(b->pad_axes[i]>=0) {
+                const int value=SDL_GameControllerGetAxis(b->controller,(SDL_GameControllerAxis)b->pad_axes[i]);
+                pressed|=b->pad_axis_dirs[i]>0?value>=b->pad_deadzone:value<=-b->pad_deadzone;
+            }
+            if(pressed)keys&=static_cast<uint16_t>(~(1u<<kRuiGbaKeyBits[i%10]));
+        }
+#else
         const struct {
             int bit;
             SDL_GameControllerButton button;
@@ -2044,9 +3644,10 @@ HostWindow::Events HostWindow::pump() {
             {9, SDL_CONTROLLER_BUTTON_LEFTSHOULDER},
         };
         for (const auto& binding : pad_map) {
-            if (SDL_GameControllerGetButton(b->controller, binding.button))
+            if (assist_pad_down(b->controller, 1 + binding.button))
                 keys &= static_cast<uint16_t>(~(1u << binding.bit));
         }
+#endif
     }
     if (b->touch_controls) {
         const uint16_t touch_buttons = active_touch_buttons(b);
@@ -2056,13 +3657,22 @@ HostWindow::Events HostWindow::pump() {
 #if defined(GBARECOMP_RUNTIME_UI)
     if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui))
         ev.keyinput = 0x03FFu;
+    // The Select+Start chord was for the menu: keep both from the game until
+    // they are released, so closing the menu doesn't hand it a held Start.
+    if (b->runtime_ui_chord_held) {
+        const bool held = b->controller &&
+            (SDL_GameControllerGetButton(b->controller, SDL_CONTROLLER_BUTTON_START) ||
+             SDL_GameControllerGetButton(b->controller, SDL_CONTROLLER_BUTTON_BACK));
+        if (held) ev.keyinput |= (1u << 2) | (1u << 3);
+        else b->runtime_ui_chord_held = false;
+    }
 #endif
 
     int mouse_x = 0;
     int mouse_y = 0;
     const Uint32 mouse_buttons = SDL_GetRelativeMouseState(&mouse_x, &mouse_y);
     ev.mouse_gyro_active =
-        !b->touch_controls && (mouse_buttons & SDL_BUTTON_LMASK) != 0;
+        !touch_input_enabled(b) && (mouse_buttons & SDL_BUTTON_LMASK) != 0;
     ev.gyro_delta_x = ev.mouse_gyro_active ? mouse_x : 0;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     if (b->device_gyro) {
@@ -2153,13 +3763,14 @@ bool HostWindow::open(int /*scale*/, int /*base_w*/, int /*base_h*/,
                       const char* /*title*/, const char* /*screen*/,
                       bool /*linear_filter*/, bool /*sharp_filter*/,
                       bool /*resize_driven_view*/,
-                      bool /*freely_resizable_window*/) {
+                      bool /*freely_resizable_window*/, int /*audio_rate*/) {
     std::fprintf(stderr,
                  "host_window: built without SDL2; --window unavailable\n");
     return false;
 }
 
 void HostWindow::close() { open_ = false; }
+void HostWindow::set_title(const char*) {}
 
 bool HostWindow::set_surface_size(int /*base_w*/, int /*base_h*/) {
     return false;
@@ -2169,11 +3780,21 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
     return false;
 }
 
+bool HostWindow::hd_jobs_available() { return false; }
+bool HostWindow::present_hd(const gba::GbaHighResolutionFrame::DrawFrame&) { return false; }
+bool HostWindow::readback_hd(std::vector<uint8_t>&,unsigned&,unsigned&) { return false; }
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+bool HostWindow::present_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>&) { return false; }
+bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>&,std::vector<uint8_t>&) { return false; }
+#endif
 void HostWindow::present(const uint8_t* /*rgb888*/) {}
+void HostWindow::present(const uint8_t*, unsigned, unsigned) {}
 
 void HostWindow::load_input_config(const char* /*dir*/,
                                    bool /*assist_tools_default*/,
-                                   int /*fast_forward_multiplier_default*/) {}
+                                   int /*fast_forward_multiplier_default*/,
+                                   const char* /*config_filename*/,
+                                   const char* /*keybinds_filename*/) {}
 void HostWindow::set_fullscreen(int /*mode*/) {}
 int  HostWindow::fullscreen() const { return 0; }
 void HostWindow::adjust_scale(int /*delta*/) {}
@@ -2182,12 +3803,35 @@ int  HostWindow::volume() const { return 100; }
 int  HostWindow::window_scale() const { return 1; }
 void HostWindow::set_linear_filter(bool /*enabled*/) {}
 bool HostWindow::linear_filter() const { return false; }
+void HostWindow::set_integer_scale(bool) {}
+bool HostWindow::integer_scale() const { return false; }
+void HostWindow::set_scanlines(bool, int) {}
+bool HostWindow::scanlines() const { return false; }
+int HostWindow::scanline_strength() const { return 35; }
+bool HostWindow::saved_audio_enhanced(bool& /*enabled*/) const { return false; }
+void HostWindow::save_audio_enhanced(bool /*enabled*/) {}
 void HostWindow::set_audio_enabled(bool /*enabled*/) {}
 bool HostWindow::audio_enabled() const { return false; }
 void HostWindow::set_resize_driven_view(bool /*enabled*/) {}
 #if defined(GBARECOMP_RUNTIME_UI)
 void HostWindow::set_runtime_ui(RecompRuntimeUi* /*ui*/) {}
 #endif
+void HostWindow::configure_touch(bool /*policy*/, std::uint32_t /*claims*/,
+                                 int /*pad_default*/, bool /*emulate_touch*/) {}
+void HostWindow::set_touch_config_dir(const char* /*dir*/) {}
+bool HostWindow::touch_controls_available() const { return false; }
+bool HostWindow::touch_pad_visible() const { return false; }
+void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
+void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
+                                  std::uint32_t) {}
+void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}
+float HostWindow::px_per_mm() const { return 96.0f / 25.4f; }
+void HostWindow::set_presentation_anchor_top(bool) {}
+void HostWindow::set_scene_presentation(bool, bool) {}
+bool HostWindow::wait_for_foreground() { return false; }
+void HostWindow::haptic_pulse(int, float) {}
+void host_haptic_pulse(int, float) {}
+void host_request_settings_menu() {}
 void HostWindow::set_fps_readout(bool /*on*/) {}
 bool HostWindow::fps_readout() const { return false; }
 bool HostWindow::assist_tools_enabled() const { return true; }
@@ -2195,6 +3839,10 @@ int HostWindow::fast_forward_multiplier() const { return 4; }
 
 void HostWindow::push_audio_samples(const int16_t* /*samples*/,
                                     std::size_t /*count*/) {}
+void HostWindow::push_audio_block(const int16_t* /*samples*/,
+                                  std::size_t /*count*/, uint32_t /*rate*/) {}
+void HostWindow::push_audio_stereo_block(const int16_t*, std::size_t, uint32_t) {}
+void HostWindow::reset_audio() {}
 
 void HostWindow::service_events() {}
 

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -373,7 +374,9 @@ void cmd_audio_trace(gba::GbaBus& bus, std::string_view req,
         max_entries = gba::GbaAudio::kFifoTraceSize;
     }
     uint32_t start = available - static_cast<uint32_t>(max_entries);
-    out = "{\"ok\":true,\"entries\":[";
+    out = gba::GbaAudio::debug_fifo_trace_enabled()
+        ? "{\"ok\":true,\"enabled\":true,\"entries\":["
+        : "{\"ok\":true,\"enabled\":false,\"entries\":[";
     for (uint32_t i = 0; i < max_entries; ++i) {
         auto tr = bus.audio().debug_trace_entry(start + i);
         if (i) out += ",";
@@ -414,8 +417,10 @@ void cmd_runtime_trace(const TcpDebugServer::Context& ctx,
     uint32_t n = ctx.runtime_trace_copy(
         entries.data(), static_cast<uint32_t>(entries.size()));
 
-    char hdr[80];
-    std::snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"count\":%u,\"entries\":[",
+    char hdr[104];
+    std::snprintf(hdr, sizeof(hdr),
+                  "{\"ok\":true,\"enabled\":%s,\"count\":%u,\"entries\":[",
+                  runtime_trace_enabled() ? "true" : "false",
                   static_cast<unsigned>(n));
     out = hdr;
     for (uint32_t i = 0; i < n; ++i) {
@@ -524,10 +529,12 @@ void cmd_irq_cap(std::string_view req, std::string& out) {
 }
 
 // ── MMIO write-trace ring query (Axis 4) ───────────────────────────────
-// {"cmd":"mmio_cap","count":C,"start":S?} -> {ok,total,oldest,first,count,
+// {"cmd":"mmio_cap","count":C,"start":S?} -> {ok,enabled,total,oldest,first,count,
 // entries:[{cycle,addr,value,size,pc}...]}. Non-destructive window query of the
-// always-on IO write-trace ring (gba_io.cpp). Default returns the most recent
-// `count` writes; `start` requests an absolute index window.
+// opt-in IO write-trace ring (gba_io.cpp). Default returns the most recent
+// `count` writes; `start` requests an absolute index window. enabled=false means
+// GBARECOMP_MMIO_CAP/GBARECOMP_MMIO_DUMP was not set, distinct from an enabled
+// ring with zero entries.
 void cmd_mmio_cap(std::string_view req, std::string& out) {
     uint64_t count = 4096, parsed = 0;
     if (extract_uint(req, "\"count\"", parsed) ||
@@ -546,10 +553,11 @@ void cmd_mmio_cap(std::string_view req, std::string& out) {
     std::vector<gba::MmioCapEntry> buf(static_cast<std::size_t>(count));
     uint64_t first = 0;
     std::size_t n = gba::gba_mmio_cap_query(start, buf.size(), buf.data(), first);
-    char hdr[176];
+    char hdr[200];
     std::snprintf(hdr, sizeof(hdr),
-                  "{\"ok\":true,\"total\":%llu,\"oldest\":%llu,\"first\":%llu,"
+                  "{\"ok\":true,\"enabled\":%s,\"total\":%llu,\"oldest\":%llu,\"first\":%llu,"
                   "\"count\":%llu,\"entries\":[",
+                  gba::gba_mmio_cap_enabled() ? "true" : "false",
                   static_cast<unsigned long long>(total),
                   static_cast<unsigned long long>(oldest),
                   static_cast<unsigned long long>(first),
@@ -585,7 +593,7 @@ void cmd_state_hash(const TcpDebugServer::Context& ctx, std::string& out) {
     };
     uint64_t iw = fnv(ctx.bus->iwram_ptr(), 32 * 1024);
     uint64_t ew = fnv(ctx.bus->ewram_ptr(), 256 * 1024);
-    uint64_t vr = fnv(ctx.bus->vram_ptr(), 96 * 1024);
+    uint64_t vr = fnv(ctx.bus->vram_read_view().data(), 96 * 1024);
     uint64_t pa = fnv(ctx.bus->pal_ptr(), 1024);
     uint64_t oa = fnv(ctx.bus->oam_ptr(), 1024);
     unsigned long long cyc = g_runtime_cycles;
@@ -612,6 +620,8 @@ void cmd_state_hash(const TcpDebugServer::Context& ctx, std::string& out) {
 void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
               std::string& out, bool& want_quit, bool& step_failed) {
     out.clear();
+
+    if (ctx.extension && ctx.extension(std::string(req), out)) return;
 
     auto contains = [&](const char* tok) {
         return req.find(tok) != std::string_view::npos;
@@ -887,12 +897,57 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
     }
     if (contains("\"read_vram\"")) {
         if (!ctx.bus) { emit_error(out, "bus unavailable"); return; }
-        cmd_read_region(ctx.bus->vram_ptr(), 96 * 1024, req, out, 0x06000000u);
+        cmd_read_region(ctx.bus->vram_read_view().data(), 96 * 1024, req, out, 0x06000000u);
         return;
     }
     if (contains("\"read_iwram\"")) {
         if (!ctx.bus) { emit_error(out, "bus unavailable"); return; }
         cmd_read_region(ctx.bus->iwram_ptr(), 32 * 1024, req, out, 0x03000000u);
+        return;
+    }
+    if (contains("\"read_rom\"")) {
+        if (!ctx.bus || !ctx.bus->rom_ptr() || !ctx.bus->rom_size()) {
+            emit_error(out, "ROM unavailable"); return;
+        }
+        // Immutable backing bytes: inspection must not alter waitstates,
+        // prefetch state or cartridge-device readback.
+        cmd_read_region(ctx.bus->rom_ptr(), ctx.bus->rom_size(), req, out, 0x08000000u);
+        return;
+    }
+    // Debug/validation poke: {"cmd":"write_mem","addr":A,"hex":"0a0b.."}
+    // writes raw bytes into EWRAM/IWRAM/palette/VRAM/OAM backing memory (no
+    // bus side effects). For cheat-assisted coverage runs, never gameplay.
+    if (contains("\"write_mem\"")) {
+        if (!ctx.bus) { emit_error(out, "bus unavailable"); return; }
+        uint64_t addr = 0;
+        std::string hex;
+        if (!extract_uint(req, "\"addr\"", addr) || !extract_string(req, "\"hex\"", hex) ||
+            hex.empty() || (hex.size() & 1u)) {
+            emit_error(out, "missing addr/hex");
+            return;
+        }
+        struct Region { uint32_t base; uint8_t* ptr; std::size_t size; };
+        const Region regions[] = {
+            {0x02000000u, ctx.bus->ewram_ptr(), 256u * 1024u},
+            {0x03000000u, ctx.bus->iwram_ptr(), 32u * 1024u},
+            {0x05000000u, ctx.bus->pal_ptr(), 1024u},
+            {0x06000000u, ctx.bus->vram_ptr(), 96u * 1024u},
+            {0x07000000u, ctx.bus->oam_ptr(), 1024u},
+        };
+        const std::size_t len = hex.size() / 2;
+        for (const Region& r : regions) {
+            if (addr < r.base || addr + len > r.base + r.size) continue;
+            for (std::size_t i = 0; i < len; ++i) {
+                const unsigned long v = std::strtoul(hex.substr(i * 2, 2).c_str(), nullptr, 16);
+                r.ptr[addr - r.base + i] = static_cast<uint8_t>(v);
+            }
+            char ok[96];
+            std::snprintf(ok, sizeof(ok), "{\"ok\":true,\"addr\":%llu,\"len\":%zu}",
+                          static_cast<unsigned long long>(addr), len);
+            out = ok;
+            return;
+        }
+        emit_error(out, "address range is not RAM/palette/VRAM/OAM");
         return;
     }
     if (contains("\"read_ewram\"")) {
@@ -1065,7 +1120,8 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
         out = body;
         return;
     }
-    if (contains("\"screenshot\"")) {
+    const bool presentation_shot = contains("\"presentation_screenshot\"");
+    if (presentation_shot || contains("\"screenshot\"")) {
         if (!ctx.bus || !ctx.ppu) { emit_error(out, "ppu unavailable"); return; }
         const uint8_t* rgb = nullptr;
         std::vector<uint8_t> live;
@@ -1076,16 +1132,31 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
             ctx.ppu->render(live.data(),
                             ctx.bus->io().read16(0x000),
                             ctx.bus->io().raw(),
-                            ctx.bus->vram_ptr(),
+                            ctx.bus->vram_read_view().data(),
                             ctx.bus->oam_ptr(),
                             ctx.bus->pal_ptr());
             rgb = live.data();
         }
+        unsigned width = ctx.ppu->render_width(), height = ctx.ppu->render_height();
+        if (presentation_shot && ctx.ppu->high_resolution_framebuffer()) {
+            rgb = ctx.ppu->high_resolution_framebuffer();
+            width = ctx.ppu->high_resolution()->width();
+            height = ctx.ppu->high_resolution()->height();
+        }
+        // Ordinary screenshots remain native for existing accuracy tooling.
+        // The explicit presentation command inspects the completed host raster.
         // Dimensions track the active view (240x160 faithful, wider when
         // view-area expansion is on) so oracle tooling sees the real frame.
-        out = "{\"ok\":true,\"w\":" + std::to_string(ctx.ppu->render_width()) +
-              ",\"h\":" + std::to_string(ctx.ppu->render_height()) + ",\"data\":";
-        json_emit_hex(out, rgb, ctx.ppu->render_bytes());
+        out = "{\"ok\":true,\"w\":" + std::to_string(width) +
+              ",\"h\":" + std::to_string(height);
+        if (presentation_shot) {
+            const auto* hd = ctx.ppu->high_resolution();
+            out += ",\"scale\":" + std::to_string(ctx.ppu->internal_resolution()) +
+                ",\"affine_lines\":" + std::to_string(hd ? hd->affine_lines() : 0) +
+                ",\"samples\":" + std::to_string(hd ? hd->samples() : 0);
+        }
+        out += ",\"data\":";
+        json_emit_hex(out, rgb, size_t(width) * height * 3);
         out += "}";
         return;
     }
@@ -1267,6 +1338,7 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
         return;
     }
     if (contains("\"quit\"")) {
+        if (ctx.quit) ctx.quit();
         out = "{\"ok\":true,\"bye\":true}";
         want_quit = true;
         return;
@@ -1276,6 +1348,13 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
 }
 
 }  // namespace
+
+std::string TcpDebugServer::execute(const Context& ctx, const std::string& request) {
+    std::string response;
+    bool quit = false, failed = false;
+    dispatch(ctx, request, response, quit, failed);
+    return response;
+}
 
 TcpDebugServer::TcpDebugServer()  = default;
 TcpDebugServer::~TcpDebugServer() = default;
@@ -1315,13 +1394,21 @@ bool TcpDebugServer::run(int port, const Context& ctx) {
 
     std::printf("native: tcp_debug_server listening on 127.0.0.1:%d\n", port);
     std::fflush(stdout);
+    listen_sock_.store(static_cast<std::intptr_t>(srv));
+    if (stop_.load()) {
+        if (listen_sock_.exchange(-1) != -1) CLOSESOCK(srv);
+    }
 
     bool quit_server = false;
-    while (!quit_server) {
+    while (!quit_server && !stop_.load()) {
         sockaddr_in cli{};
         socklen_t clen = sizeof(cli);
         socket_t c = ::accept(srv, reinterpret_cast<sockaddr*>(&cli), &clen);
-        if (c == INVALID_SOCKET) continue;
+        if (c == INVALID_SOCKET) {
+            if (stop_.load()) break;
+            continue;
+        }
+        client_sock_.store(static_cast<std::intptr_t>(c));
 
         std::string inbuf;
         std::string resp;
@@ -1338,13 +1425,21 @@ bool TcpDebugServer::run(int port, const Context& ctx) {
                 if (!line.empty() && line.back() == '\r')
                     line.remove_suffix(1);
                 bool want_quit = false;
-                dispatch(ctx, line, resp, want_quit, step_failed);
-                resp.push_back('\n');
-                if (::send(c, resp.data(),
-                           static_cast<int>(resp.size()), 0) < 0) {
-                    client_done = true;
-                    break;
+                if (ctx.guest_request) {
+                    resp = ctx.guest_request(std::string(line));
+                    want_quit = line.find("\"quit\"") != std::string::npos;
+                } else {
+                    dispatch(ctx, line, resp, want_quit, step_failed);
                 }
+                resp.push_back('\n');
+                size_t sent = 0;
+                while (sent < resp.size()) {
+                    const int count = ::send(c, resp.data() + sent,
+                        static_cast<int>(resp.size() - sent), 0);
+                    if (count <= 0) { client_done = true; break; }
+                    sent += static_cast<size_t>(count);
+                }
+                if (client_done) break;
                 if (want_quit) {
                     client_done = true;
                     quit_server = true;
@@ -1356,20 +1451,40 @@ bool TcpDebugServer::run(int port, const Context& ctx) {
                 }
                 inbuf.erase(0, nl + 1);
             }
-            if (inbuf.size() > 8192) {
+            // Structured commands (touch scripts) can be long; keep a bound.
+            if (inbuf.size() > 262144) {
                 std::string err = "{\"ok\":false,\"error\":\"line too long\"}\n";
                 ::send(c, err.data(), static_cast<int>(err.size()), 0);
                 break;
             }
         }
+        client_sock_.store(-1);
         CLOSESOCK(c);
     }
 
-    CLOSESOCK(srv);
+    if (listen_sock_.exchange(-1) != -1) CLOSESOCK(srv);
 #ifdef _WIN32
     WSACleanup();
 #endif
     return true;
+}
+
+void TcpDebugServer::stop() {
+    stop_.store(true);
+    const std::intptr_t client = client_sock_.load();
+    if (client != -1) {
+        // Unblocks recv(); run() closes the socket itself.
+#ifdef _WIN32
+        ::shutdown(static_cast<socket_t>(client), SD_BOTH);
+#else
+        ::shutdown(static_cast<socket_t>(client), SHUT_RDWR);
+#endif
+    }
+    const std::intptr_t listener = listen_sock_.exchange(-1);
+    if (listener != -1) {
+        // Closing the listener is what unblocks accept() on every platform.
+        CLOSESOCK(static_cast<socket_t>(listener));
+    }
 }
 
 }  // namespace gbarecomp::debug

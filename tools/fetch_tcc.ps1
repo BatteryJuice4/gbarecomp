@@ -56,17 +56,29 @@ Write-Host "Staged toolchain-free overlay compiler: $TccExe"
 
 # Stage the overlay shim headers the runtime's tcc/gcc command compiles each
 # healed function against. On a source-less player box overlay_compile.cpp falls
-# back to <exe>/overlay_toolchain/include. The three headers #include each other
+# back to <exe>/overlay_toolchain/include. The shim headers #include each other
 # by filename, so flattening them into one dir resolves cleanly.
 $Inc = Join-Path $Toolchain "include"
 New-Item -ItemType Directory -Force $Inc | Out-Null
 $headers = @(
     (Join-Path $EngineRoot "src\runtime\overlay_runtime_arm.h"),
     (Join-Path $EngineRoot "src\runtime\overlay_abi.h"),
-    (Join-Path $EngineRoot "src\armv4t\runtime_arm_types.h")
+    (Join-Path $EngineRoot "src\armv4t\runtime_arm_types.h"),
+    (Join-Path $EngineRoot "src\armv4t\runtime_wait_inline.h"),
+    (Join-Path $EngineRoot "src\armv4t\runtime_wait_model.h")
 )
 foreach ($hh in $headers) {
     if (-not (Test-Path $hh)) { throw "overlay shim header missing: $hh" }
     Copy-Item $hh $Inc -Force
 }
 Write-Host "Staged overlay shim headers ($($headers.Count)) -> $Inc"
+
+# runtime_arm_types.h forwards two levels up from overlay_toolchain/include.
+# Include that exact pinned public dependency beside the toolchain.
+$CoreRelative = "external/arm-recomp-core/profiles/armv4t_gba/runtime_arm_types.h"
+$CoreSource = Join-Path $EngineRoot $CoreRelative
+if (-not (Test-Path -LiteralPath $CoreSource)) { throw "Core runtime header missing: $CoreSource" }
+$StageRoot = Split-Path -Parent ([IO.Path]::GetFullPath($Toolchain))
+$CoreDestination = Join-Path $StageRoot $CoreRelative
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $CoreDestination) | Out-Null
+Copy-Item -LiteralPath $CoreSource -Destination $CoreDestination

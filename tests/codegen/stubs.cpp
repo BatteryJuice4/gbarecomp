@@ -22,8 +22,28 @@
 #include <vector>
 
 #include "arm_ir.h"
+#include "gba_waitstates.h"
 #include "runtime_arm.h"
 #include "stubs.h"
+
+static RuntimeWaitTable power_on_waits() {
+    RuntimeWaitTable t{};
+    gba::waits_reset(t);
+    return t;
+}
+// Declared extern "C" in runtime_arm.h.
+RuntimeWaitTable g_runtime_waits = power_on_waits();
+
+namespace codegen_test {
+RuntimeWaitTable& g_waits = g_runtime_waits;
+}  // namespace codegen_test
+
+extern "C" uint32_t runtime_prefetch_stall_delta(uint32_t wait, uint32_t pc,
+                                                 uint32_t thumb) {
+    const int32_t w = static_cast<int32_t>(wait);
+    return static_cast<uint32_t>(
+        rwt_prefetch_stall(&codegen_test::g_waits, w, pc, thumb) - w);
+}
 
 namespace {
 
@@ -52,6 +72,10 @@ void bus_reset(uint32_t base, uint32_t size) {
     g_dispatch_called = false;
     g_last_swi_imm = 0;
     g_swi_called = false;
+    g_fellthrough = false;
+    g_named_sink_called = false;
+    g_mod_entry_calls = 0;
+    g_mod_entry_pc = 0;
     g_ticked_cycles = 0;
     g_cpsr_at_first_tick = UINT32_MAX;
     g_unimplemented_called = false;
@@ -98,6 +122,10 @@ uint32_t g_last_dispatch_target = 0;
 bool     g_dispatch_called      = false;
 uint32_t g_last_swi_imm         = 0;
 bool     g_swi_called           = false;
+bool     g_fellthrough          = false;
+bool     g_named_sink_called    = false;
+unsigned g_mod_entry_calls      = 0;
+uint32_t g_mod_entry_pc         = 0;
 bool     g_unimplemented_called = false;
 const char* g_unimplemented_op  = nullptr;
 uint32_t g_unimplemented_pc     = 0;
@@ -111,8 +139,8 @@ uint32_t g_unimplemented_pc     = 0;
 //   };
 //   extern "C" const DispatchEntry kDispatchTable[];
 //   extern "C" const unsigned kDispatchTableLen;
-// Provide minimal stubs. Empty length means every dispatch falls
-// through to runtime_dispatch_miss, which we override below.
+// Reserve two entries for stale mutable-code regression tests. Other
+// dispatches reach runtime_dispatch_miss, which we override below.
 struct DispatchEntry {
     uint32_t addr;
     uint8_t thumb;
@@ -120,10 +148,12 @@ struct DispatchEntry {
     void (*fn)(void);
 };
 
-extern "C" const DispatchEntry kDispatchTable[1] = {
-    {0xFFFFFFFFu, 0u, 0u, nullptr},
+static void fixed_ram_stub(void) { codegen_test::g_named_sink_called = true; }
+extern "C" const DispatchEntry kDispatchTable[2] = {
+    {0x03001002u, 1u, 0u, fixed_ram_stub},
+    {0x08001002u, 1u, 0u, fixed_ram_stub},
 };
-extern "C" const unsigned kDispatchTableLen = 0u;
+extern "C" const unsigned kDispatchTableLen = 2u;
 
 // BIOS dispatch table — empty for L1 tests. The runtime consults
 // kBiosDispatchTable first for PC < 0x4000; with length 0 every BIOS
@@ -201,6 +231,14 @@ extern "C" void bus_write_u32(uint32_t addr, uint32_t v) {
 // then observe exception-entry state + that dispatch was called
 // for pc=0x08.
 
+extern "C" void tc_named_sink(void) {
+    codegen_test::g_named_sink_called = true;
+}
+
+extern "C" void codegen_test_fellthrough(void) {
+    codegen_test::g_fellthrough = true;
+}
+
 extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
     codegen_test::g_dispatch_called = true;
     codegen_test::g_last_dispatch_target = target_pc;
@@ -255,4 +293,11 @@ extern "C" uint32_t runtime_mul_cycles(uint32_t rs_value,
                                        uint32_t signed_variant,
                                        uint32_t extra) {
     return armv4t::mul_wait_cycles(rs_value, signed_variant != 0u, extra);
+}
+
+extern "C" int gba_mod_function_entry(uint32_t pc,int thumb,ArmCpuState* cpu) {
+    if (thumb!=1 || cpu!=&g_cpu) std::abort();
+    ++codegen_test::g_mod_entry_calls;
+    codegen_test::g_mod_entry_pc=pc;
+    return 0; // exercise the ordinary native path after a declined reviewed hook
 }

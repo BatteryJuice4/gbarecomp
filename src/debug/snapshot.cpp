@@ -1,3 +1,4 @@
+#include <recomp_persistence/atomic_file.h>
 // snapshot.cpp — save-state container orchestrator. See snapshot.h.
 //
 // Container layout (all little-endian):
@@ -16,7 +17,10 @@
 
 #include "snapshot.h"
 #include "mod_state.h"
+#include "file_replace.h"
+#include <memory>
 
+#include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <unordered_map>
@@ -25,13 +29,17 @@
 #include "gba_bus.h"
 #include "gba_ppu.h"
 #include "runtime_arm.h"
+#include "runtime_bus_bridge.h"
+#include "runtime_context.h"
+
+// Defined in runtime_arm.cpp: 0 while the firmware boot intro runs.
+extern "C" uint32_t g_bios_cart_started;
 
 namespace gbarecomp::debug {
 
 namespace {
 
 constexpr char kMagic[4] = {'G', 'B', 'A', 'S'};
-constexpr uint32_t kLegacySnapshotVersion = 1;
 
 // FourCC section tags.
 constexpr uint32_t fourcc(char a, char b, char c, char d) {
@@ -48,6 +56,7 @@ constexpr uint32_t TAG_SAVE  = fourcc('S', 'A', 'V', '0');
 constexpr uint32_t TAG_PPU   = fourcc('P', 'P', 'U', '0');
 constexpr uint32_t TAG_META  = fourcc('M', 'E', 'T', 'A');
 constexpr uint32_t TAG_MODS  = fourcc('M', 'O', 'D', 'S');
+constexpr uint32_t TAG_TIME  = fourcc('T', 'I', 'M', 'E');
 
 constexpr std::size_t kRomSha1Len = 40;
 
@@ -78,14 +87,31 @@ void serialize_cpu(SnapshotWriter& w) {
     const uint32_t* data = runtime_call_stack_data();
     w.u32(depth);
     for (uint32_t i = 0; i < depth; ++i) w.u32(data[i]);
+    std::vector<RuntimeSwiContinuation> swi;
+    runtime_capture_swi_context(swi);
+    w.u32(static_cast<uint32_t>(swi.size()));
+    for (const auto& slot : swi) { w.u32(slot.continuation); w.u32(slot.return_pc); }
 }
 
-void deserialize_cpu(SnapshotReader& r) {
-    r.bytes(&g_cpu, sizeof(g_cpu));
+bool deserialize_cpu(SnapshotReader& r, bool commit) {
+    ArmCpuState cpu{};
+    r.bytes(&cpu, sizeof(cpu));
     uint32_t depth = r.u32();
+    if (!r.ok() || depth > 1024 || depth > r.remaining() / 4u) return false;
     std::vector<uint32_t> entries(depth, 0);
     for (uint32_t i = 0; i < depth; ++i) entries[i] = r.u32();
-    runtime_call_stack_restore(entries.data(), depth);
+    const uint32_t count = r.u32();
+    if (!r.ok() || count > kRuntimeSwiLimit || count > r.remaining() / 8u) return false;
+    std::vector<RuntimeSwiContinuation> swi(count);
+    for (auto& slot : swi) { slot.continuation = r.u32(); slot.return_pc = r.u32(); }
+    if (!r.ok() || r.remaining() != 0) return false;
+    if (commit) {
+        g_cpu = cpu;
+        if (cpu.R[15] >= 0x02000000u) g_bios_cart_started = 1;  // restored past the boot intro
+        runtime_call_stack_restore(entries.data(), depth);
+        runtime_restore_swi_context(swi);
+    }
+    return true;
 }
 
 void serialize_meta(SnapshotWriter& w, const SnapshotContext& ctx) {
@@ -119,10 +145,7 @@ bool save_state_bytes(std::vector<uint8_t>* out, const SnapshotContext& ctx,
     char sha1[kRomSha1Len];
     fill_rom_sha1(sha1, ctx.rom_sha1);
 
-    // Version 2 deliberately remains the container version.  MODS is a tagged
-    // optional section: v2 files written before mod-state existed still load
-    // for an empty catalog, while any active catalog requires its exact MODS
-    // identity on load.
+    // A non-empty provider catalog requires its exact MODS identity on load.
     SnapshotWriter mods;
     const bool has_mod_state = ctx.mod_state && ctx.mod_state->size() != 0;
     if (has_mod_state && !ctx.mod_state->serialize(mods, err)) return false;
@@ -131,7 +154,7 @@ bool save_state_bytes(std::vector<uint8_t>* out, const SnapshotContext& ctx,
     w.bytes(kMagic, 4);
     w.u32(kSnapshotVersion);
     w.bytes(sha1, kRomSha1Len);
-    w.u32(has_mod_state ? 8 : 7);  // section_count
+    w.u32(has_mod_state ? 9 : 8);  // section_count
 
     add_section(w, TAG_CPU,   [&](SnapshotWriter& s) { serialize_cpu(s); });
     add_section(w, TAG_BUS,   [&](SnapshotWriter& s) { ctx.bus->serialize(s); });
@@ -140,6 +163,12 @@ bool save_state_bytes(std::vector<uint8_t>* out, const SnapshotContext& ctx,
     add_section(w, TAG_SAVE,  [&](SnapshotWriter& s) { ctx.bus->save().serialize(s); });
     add_section(w, TAG_PPU,   [&](SnapshotWriter& s) { ctx.ppu->serialize(s); });
     add_section(w, TAG_META,  [&](SnapshotWriter& s) { serialize_meta(s, ctx); });
+    add_section(w, TAG_TIME, [&](SnapshotWriter& s) {
+        RuntimeTimingContext timing;
+        runtime_capture_timing_context(timing);
+        s.u64(timing.cycles); s.u64(timing.vblank_starts); s.u64(timing.yielded_vblank);
+        s.u64(timing.pending_cycles); s.u64(static_cast<uint64_t>(timing.event_budget));
+    });
     if (has_mod_state) {
         w.u32(TAG_MODS);
         w.u32(static_cast<uint32_t>(mods.size()));
@@ -154,19 +183,13 @@ bool save_state(const char* path, const SnapshotContext& ctx, std::string* err) 
     std::vector<uint8_t> blob;
     if (!save_state_bytes(&blob, ctx, err)) return false;
 
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        if (err) *err = std::string("snapshot: cannot open for write: ") + path;
-        return false;
-    }
-    f.write(reinterpret_cast<const char*>(blob.data()),
-            static_cast<std::streamsize>(blob.size()));
-    if (!f) {
-        if (err) *err = std::string("snapshot: write failed: ") + path;
+    if (!recomp_atomic_file_store(path, blob.data(), blob.size())) {
+        if (err) *err = "snapshot: atomic publication failed: " + std::string(path);
         return false;
     }
     return true;
 }
+
 
 bool load_state_bytes(const uint8_t* data, std::size_t size,
                       const SnapshotContext& ctx, std::string* err) {
@@ -188,7 +211,7 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
         return false;
     }
     uint32_t version = head.u32();
-    if (version != kSnapshotVersion && version != kLegacySnapshotVersion) {
+    if (version != kSnapshotVersion) {
         if (err) {
             *err = "snapshot: version mismatch (file v" +
                    std::to_string(version) + ", runtime v" +
@@ -245,7 +268,6 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
         cursor = payload_off + len;
     }
 
-    const bool legacy_v1 = version == kLegacySnapshotVersion;
     if (cursor != size) {
         if (err) *err = "snapshot: trailing container data";
         return false;
@@ -253,30 +275,11 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
 
     // All gameplay-relevant sections must be present. META is advisory.
     const uint32_t required[] = {TAG_CPU, TAG_BUS, TAG_IO,
-                                 TAG_AUDIO, TAG_SAVE, TAG_PPU};
+                                 TAG_AUDIO, TAG_SAVE, TAG_PPU, TAG_TIME};
     for (uint32_t tag : required) {
         if (sections.find(tag) == sections.end()) {
             if (err) *err = "snapshot: missing required section";
             return false;
-        }
-    }
-
-    // v1 predates trusted native state.  Its only defined on-disk schema is
-    // the original seven sections written by the v1 serializer.  Do not infer
-    // MODS payloads or section lengths from arbitrary bytes: fully frame the
-    // known container first, then permit it solely for an empty catalog.
-    if (legacy_v1) {
-        const uint32_t legacy_required[] = {TAG_CPU, TAG_BUS, TAG_IO, TAG_AUDIO,
-                                            TAG_SAVE, TAG_PPU, TAG_META};
-        if (section_count != 7 || sections.size() != 7) {
-            if (err) *err = "snapshot: unsupported legacy v1 section catalog";
-            return false;
-        }
-        for (uint32_t tag : legacy_required) {
-            if (sections.find(tag) == sections.end()) {
-                if (err) *err = "snapshot: unsupported legacy v1 section catalog";
-                return false;
-            }
         }
     }
 
@@ -285,10 +288,6 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
     // catalog/schema mismatch cannot partially mutate guest state.
     const bool active_mod_catalog = ctx.mod_state && ctx.mod_state->size() != 0;
     auto mods_it = sections.find(TAG_MODS);
-    if (legacy_v1 && active_mod_catalog) {
-        if (err) *err = "snapshot: legacy v1 has no MODS migration for active mod catalog";
-        return false;
-    }
     if (active_mod_catalog && mods_it == sections.end()) {
         if (err) *err = "snapshot: missing MODS section for active mod catalog";
         return false;
@@ -311,9 +310,45 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
         return SnapshotReader(base, len);
     };
 
-    { SnapshotReader r = reader_for(TAG_CPU);   deserialize_cpu(r); }
+    RuntimeTimingContext timing;
+    {
+        if (sections.at(TAG_TIME).len != 40) {
+            if (err) *err = "snapshot: invalid timing section size";
+            return false;
+        }
+        auto r = reader_for(TAG_TIME);
+        timing.cycles=r.u64(); timing.vblank_starts=r.u64(); timing.yielded_vblank=r.u64();
+        timing.pending_cycles=r.u64(); timing.event_budget=static_cast<int64_t>(r.u64());
+        if (timing.pending_cycles > gba::GbaPpu::kCyclesPerFrame ||
+            timing.event_budget < 0 || timing.event_budget > gba::GbaPpu::kCyclesPerFrame) {
+            if (err) *err = "snapshot: invalid pending device timing";
+            return false;
+        }
+    }
+
+    {
+        SnapshotReader r = reader_for(TAG_CPU);
+        if (!deserialize_cpu(r, false)) {
+            if (err) *err = "snapshot: invalid CPU continuation";
+            return false;
+        }
+    }
+    {
+        // Stereo PCM changes the audio payload. Validate its bounded ring and
+        // cursors before touching any live CPU, memory, or persistent progress.
+        auto staged = std::make_unique<gba::GbaAudio>();
+        auto r = reader_for(TAG_AUDIO);
+        staged->deserialize(r);
+        if (!r.ok() || r.remaining() != 0) {
+            if (err) *err = "snapshot: invalid audio payload";
+            return false;
+        }
+    }
+    { SnapshotReader r = reader_for(TAG_CPU);   deserialize_cpu(r, true); }
     { SnapshotReader r = reader_for(TAG_BUS);   ctx.bus->deserialize(r); }
     { SnapshotReader r = reader_for(TAG_IO);    ctx.bus->io().deserialize(r); }
+    // WAITCNT arrived with the IO page; re-derive the bus wait-state table.
+    ctx.bus->refresh_waitstates();
     { SnapshotReader r = reader_for(TAG_AUDIO); ctx.bus->audio().deserialize(r); }
     { SnapshotReader r = reader_for(TAG_SAVE);  ctx.bus->save().deserialize(r); }
     { SnapshotReader r = reader_for(TAG_PPU);   ctx.ppu->deserialize(r); }
@@ -328,6 +363,7 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
         // live, so continuing after a provider violation would be unsafe.
         if (!ctx.mod_state->restore(mods_reader, err)) std::abort();
     }
+    runtime_restore_timing_context(timing);
 
     return true;
 }

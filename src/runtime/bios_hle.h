@@ -1,19 +1,23 @@
-// bios_hle.h — opt-in High-Level Emulation of GBA BIOS SWI calls.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+// Full text: third_party/MPL-2.0.txt
 //
-// The recompiled real BIOS (LLE) is this project's default and remains the
-// correctness oracle (PRINCIPLES.md "BIOS is sacred — recompiled and
-// dispatched"). HLE is an *alternative*, selected per-game via the config
-// (`[bios].hle = true`), the `--bios-hle` CLI flag, or the GBARECOMP_BIOS_HLE
-// env var. It is the PRINCIPLES.md "verified-enhancement HLE" carve-out: opt-in,
-// LLE stays load-bearing, and any SWI the HLE layer does not implement
-// transparently falls through to the recompiled BIOS (so HLE never breaks a
-// game and is never load-bearing beyond what it covers).
+// bios_hle.h — High-Level Emulation of GBA BIOS SWI and firmware IRQ/wait
+// services: the default for every title, harness and mode.
+//
+// GBARECOMP_BIOS_IMPLEMENTATION=HLE (default) services the SWI catalog and the
+// firmware IRQ entry/return and Halt/IntrWait/VBlankIntrWait natively; SWIs the
+// catalog does not cover run the recompiled real BIOS. =LLE is the one named
+// build selection that runs the recompiled real BIOS for every service. There
+// is no runtime switch.
 //
 // Mechanism: bios_hle_set_mode() installs (or clears) the runtime_swi hook
 // g_bios_hle_hook (declared in runtime_arm.h). With HLE on, runtime_swi calls
 // bios_hle_dispatch() BEFORE the SVC-mode exception entry; a handled SWI resumes
-// the caller at LR with no BIOS dispatch. Default = Off = pure LLE, byte for
-// byte identical to a build compiled without any HLE.
+// the caller at LR with no BIOS dispatch. With the default LLE math build,
+// catalog Off clears the hook. A native math build keeps only its selected
+// math operations active when the legacy catalog is Off.
 //
 // The SWI semantics here are ported from mGBA's src/gba/bios.c (MPL-2.0,
 // © Jeffrey Pfau) and GBATEK; see THIRD_PARTY_ATTRIBUTION.md.
@@ -25,13 +29,23 @@
 namespace gba {
 
 enum class BiosHleMode {
-    Off,   // pure LLE — recompiled BIOS services every SWI (default)
+    Off,   // legacy catalog off; independently built native families remain
     On,    // HLE where implemented, LLE fallback otherwise
+    Native // firmware services and protected reads without a BIOS image
 };
 
-// Install or clear the runtime_swi HLE hook. Off clears g_bios_hle_hook back to
-// nullptr (pure LLE). Safe to call once at runtime bring-up.
+// Install the catalog or the fixed build-selected family. Safe to call once at
+// runtime bring-up. There is no player-facing native-math runtime selector.
 void bios_hle_set_mode(BiosHleMode mode);
+void bios_hle_set_interrupts_enabled(bool enabled);
+
+// Build selection GBARECOMP_BIOS_IMPLEMENTATION: true for the default HLE build,
+// false for the named LLE selection (recompiled real BIOS for every service).
+bool bios_hle_build_default();
+// Hooks a session instance installs for its own execution context, so link and
+// netplay machines get the same BIOS services as the single-player runner.
+int (*bios_hle_swi_hook(BiosHleMode mode))(uint32_t);
+int (*bios_hle_firmware_hook(bool enabled))(uint32_t, int);
 
 // Current mode (for the startup banner / diagnostics).
 BiosHleMode bios_hle_mode();
