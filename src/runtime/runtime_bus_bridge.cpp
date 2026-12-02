@@ -866,48 +866,18 @@ extern "C" void runtime_tick(uint32_t cycles) {
     // but materialize device state only when the next-event horizon is reached.
     // (IRQ-eligibility is still checked every instruction below — that is cheap,
     // and IF can only change at a flush, so checking between flushes is exact.)
-    //
-    // A single guest instruction's cycles can straddle a scheduled device
-    // deadline (a multi-cycle LDM/multiply/slow-ROM access spans more cycles
-    // than a timer overflow is away). Previously the whole instruction's
-    // cycles were always batched into one flush, so the flush — and any
-    // DMA-steal cost discovered during it — landed at "whenever this
-    // instruction finished" rather than at the deadline itself, overshooting
-    // by up to (cycles-1). mGBA's own scheduler never accumulates this: every
-    // timed event (GBATimerUpdateRegister, GBAAudioSampleFIFO) re-anchors to
-    // the true deadline via `mTimingCurrentTime() - cyclesLate` before
-    // scheduling what comes next, so it never drifts. We can't rewind
-    // g_runtime_cycles (CPU instructions already retired), but we CAN stop
-    // overshooting the flush boundary: split this instruction's cycles at
-    // each scheduled deadline instead of always deferring to the end, so
-    // device state (and any DMA-steal cost) materializes at the precise
-    // cycle it was due, not up to a full instruction late. This doesn't
-    // reach mGBA's mid-instruction precision (the CPU still executes whole
-    // instructions atomically), but it removes the "overshoot by an entire
-    // instruction's cost" component of the drift.
-    uint32_t remaining = cycles;
-    while (remaining > 0) {
-        uint32_t chunk = remaining;
-        if (g_event_budget > 0 &&
-            static_cast<uint64_t>(g_event_budget) < remaining) {
-            chunk = static_cast<uint32_t>(g_event_budget);
-        }
-        g_pending_cycles += chunk;
-        g_event_budget   -= static_cast<long long>(chunk);
-        remaining        -= chunk;
-        if (g_event_budget <= 0) {
-            tick_devices(bus, ppu, static_cast<uint32_t>(g_pending_cycles));
-            g_pending_cycles = 0;
-            recompute_event_budget(bus, ppu);
-            // A timed/FIFO DMA may have fired inside that flush; charge its
-            // stolen bus cycles at this same precise boundary (advancing the
-            // clock + devices) before continuing to the next chunk, so a
-            // DMA-end IRQ or a timer that overflowed during the steal is
-            // seen at the right point relative to this instruction's
-            // remaining cycles.
-            drain_dma_steal(bus, ppu);
-        }
+    g_pending_cycles += cycles;
+    g_event_budget   -= static_cast<long long>(cycles);
+    if (g_event_budget <= 0) {
+        tick_devices(bus, ppu, static_cast<uint32_t>(g_pending_cycles));
+        g_pending_cycles = 0;
+        recompute_event_budget(bus, ppu);
     }
+
+    // A timed/FIFO DMA may have fired inside that flush; charge its stolen bus
+    // cycles (advancing the clock + devices) before the IRQ-eligibility check,
+    // so a DMA-end IRQ or a timer that overflowed during the steal is seen now.
+    drain_dma_steal(bus, ppu);
 
     if (bus->io().irq_pending() && (g_cpu.cpsr & CPSR_I_BIT) == 0) {
         g_runtime_irq_from_halt = bus->io().halted() ? 1u : 0u;
