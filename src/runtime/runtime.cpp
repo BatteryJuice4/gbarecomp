@@ -1563,9 +1563,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         const std::filesystem::path executable_dir =
             executable.has_parent_path() ? executable.parent_path()
                                          : std::filesystem::path(".");
-        if (!mod_runtime_initialize(executable_dir / "mods",
+        if (!mod_runtime_initialize(executable_dir / run_options_mods_dir(opts),
                                     opts.mod_game_id, args.rom_sha1, &err,
-                                    player_dir / "mods")) {
+                                    player_dir / run_options_mods_dir(opts))) {
             std::fprintf(stderr,
                          "[gbarecomp:runtime] mods unavailable: %s\n",
                          err.c_str());
@@ -4646,7 +4646,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     diag_config.sidecars = {
         {player_config.string(), ".config.ini"},
         {args.config, ".game.toml"},
-        {(diag_exe_dir / "mods" / "state.toml").string(), ".mods.toml"},
+        {(diag_exe_dir / run_options_mods_dir(opts) / "state.toml").string(), ".mods.toml"},
         {args.save_path, ".sav"},
     };
     {
@@ -4806,7 +4806,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         // Read only the host preference even when no gameplay catalog was
         // activated. Catalog loading and activation remain disabled in netplay.
         const int saved_recording = mod_runtime_saved_diagnostic_replay_enabled(
-            diag_exe_dir / "mods");
+            diag_exe_dir / run_options_mods_dir(opts));
         if (saved_recording >= 0) want = saved_recording != 0;
         if (mods_ready && gba_mod_diagnostic_replay_enabled() >= 0)
             want = gba_mod_diagnostic_replay_enabled() != 0;

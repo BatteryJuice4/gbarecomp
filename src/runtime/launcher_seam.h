@@ -827,9 +827,9 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
         opts.builtin_rom_sha1 && *opts.builtin_rom_sha1) {
         std::string mod_error;
         if (gbarecomp::mod_runtime_initialize(
-                std::filesystem::path(dir) / "mods",
+                std::filesystem::path(dir) / gbarecomp::run_options_mods_dir(opts),
                 opts.mod_game_id, opts.builtin_rom_sha1, &mod_error,
-                player_dir / "mods")) {
+                player_dir / gbarecomp::run_options_mods_dir(opts))) {
             mod_provider = gbarecomp::mod_runtime_launcher_provider();
         } else {
             std::fprintf(stderr, "[gbarecomp:launcher] mods unavailable: %s\n",
@@ -966,7 +966,7 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
     std::string rom_patch_cache_dir;
     if (opts.launcher_enable_rom_patches) {
         const std::filesystem::path cache =
-            player_dir / "mods" / "rom-patches";
+            player_dir / gbarecomp::run_options_mods_dir(opts) / "rom-patches";
         std::error_code cache_error;
         std::filesystem::create_directories(cache, cache_error);
         if (!cache_error) rom_patch_cache_dir = cache.string();

@@ -73,6 +73,11 @@ struct RunOptions {
     // Packages target this stable ID plus builtin_rom_sha1 and may activate
     // only trusted callbacks statically registered by the game executable.
     const char* mod_game_id = nullptr;
+    // Folder name, next to the executable and in the player directory, that
+    // holds the mod catalog (packages + state.toml). Null or empty keeps
+    // "mods". Lets two variants of one title (an original and a translation)
+    // share an executable directory without sharing mod state.
+    const char* mods_dir_name = nullptr;
     // Optional trusted, offline data-only preparation. Called once after the
     // original cartridge and selected mod assets have been verified, before
     // any guest execution. The buffer is the process-local ROM image; its
@@ -386,6 +391,10 @@ struct RunOptions {
 // Empty result means the cartridge/profile-derived default; no game or UI runs.
 bool resolve_native_save_override(int argc, char** argv, const RunOptions& options,
                                   std::string* path, std::string* error);
+
+inline const char* run_options_mods_dir(const RunOptions& opts) {
+    return opts.mods_dir_name && *opts.mods_dir_name ? opts.mods_dir_name : "mods";
+}
 
 int run_game(int argc, char** argv, const RunOptions& opts = {});
 
