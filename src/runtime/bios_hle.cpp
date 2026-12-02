@@ -17,9 +17,11 @@
 // TIMING NOTE: the cycle cost charged per SWI is an approximation. The LLE
 // (recompiled real BIOS) accrues the exact hardware cycle count as it executes;
 // HLE cannot reproduce that bit-for-bit without re-deriving every stall. Where
-// mGBA provides a closed-form stall (Div/Sqrt/ArcTan/LZ77) we port it; the rest
-// charge a nominal cost. Cycle-exact HLE is a known limitation of HLE mode
-// (opt-in); LLE remains the timing oracle.
+// mGBA provides a closed-form stall (Div/Sqrt/ArcTan/LZ77) we port it;
+// CpuSet/CpuFastSet use a closed form derived from the BIOS loops and the live
+// wait-state table (cpu_set_cycles below); the rest charge a nominal cost.
+// Cycle-exact HLE is a known limitation of HLE mode (opt-in); LLE remains the
+// timing oracle.
 //
 // FLOAT NOTE: the affine SWIs (BgAffineSet/ObjAffineSet) and MidiKey2Freq use
 // host float math (matching mGBA), which can differ from the real BIOS fixed
@@ -29,8 +31,9 @@
 #include "gba_bus.h"
 #include "../gba/signed_bits.h"
 
-#include "runtime_arm.h"  // g_cpu, runtime_tick, bus_read_u*/bus_write_u*
+#include "runtime_arm.h"  // g_cpu, g_runtime_waits, runtime_tick, bus_*
 #include "runtime_bus_bridge.h"
+#include "runtime_wait_model.h"
 
 #include <bit>
 #include <cmath>
@@ -212,6 +215,79 @@ int32_t _Sqrt(uint32_t x, uint32_t* cycles) {
 }
 
 // ── memory-copy SWIs ────────────────────────────────────────────────────────
+
+// Cycle cost of CpuSet/CpuFastSet, derived from the firmware loops and the live
+// wait-state table, so a copy costs what the recompiled BIOS charges for it.
+// The loops run from the zero-wait BIOS, so every loop opcode fetch is 1 cycle:
+//   CpuSet   (THUMB 0xB66..)  per unit, beyond its data accesses:
+//     32-bit copy 8 (cmp, bge, ldmia+I, stmia+fetch, b=2S+1N), fill 6,
+//     16-bit copy 9 (ldrh/strh/adds),                          fill 7.
+//   CpuFastSet (ARM 0xC04..)  per 8-word block: copy 7, fill 5.
+// Block transfers charge N for the first word and S for the rest, the same
+// convention as the interpreter. The fixed parts are the SWI entry, argument
+// decode, BIOS source check and return; they were measured on mGBA with the
+// canonical BIOS from an IWRAM THUMB caller (vector to return, refill
+// included), and are 2 cycles larger here because swi_enter charges the HLE
+// path 1+fetch instead of the LLE path's 3+fetch.
+// Calibration: mGBA, 2160 cases (6 modes x 6 source x 5 destination regions x
+// 4 WAITCNT values x counts 16/64/72) plus count edge cases: exact for every
+// source except cartridge-ROM block loads, where mGBA's LDM charges
+// 2*(S-N) fewer cycles than the N-then-S convention used here.
+uint32_t data_cycles(uint32_t addr, unsigned width, bool sequential) {
+    const RuntimeWaitTable& t = g_runtime_waits;
+    const uint32_t region = addr >> 24;
+    if (region > 0xFu) return 1u;
+    if (region >= 0xEu) return 1u + t.n16[region];  // SRAM: 8-bit bus, always N
+    if (width == 4u) return 1u + (sequential ? t.s32[region] : t.n32[region]);
+    return 1u + (sequential ? t.s16[region] : t.n16[region]);
+}
+
+uint32_t block_cycles(uint32_t addr, uint32_t words) {
+    return data_cycles(addr, 4, false) + (words - 1u) * data_cycles(addr, 4, true);
+}
+
+// Refill of the caller's pipeline when the BIOS returns to LR (N+S fetch in
+// the caller's region). The LLE BIOS pays it on its return; the HLE resumes
+// straight at LR, so it is charged here. The fixed costs below were measured
+// with an IWRAM caller, whose refill is 2.
+uint32_t return_refill_extra() {
+    const uint32_t lr = R(15);
+    const uint32_t thumb = (g_cpu.cpsr & 0x20u) ? 1u : 0u;
+    const uint32_t refill = 2u + rwt_code_wait(&g_runtime_waits, lr, thumb, 0u) +
+                            rwt_code_wait(&g_runtime_waits, lr, thumb, 1u);
+    return refill > 2u ? refill - 2u : 0u;
+}
+
+uint32_t cpu_set_cycles(uint32_t src, uint32_t dst, uint32_t ctrl) {
+    const uint32_t count = ctrl & 0x1FFFFFu;
+    const bool fill = (ctrl >> 24) & 1u;
+    const bool w32 = (ctrl >> 26) & 1u;
+    uint32_t cycles = 2u + return_refill_extra();
+    if (!count) return cycles + 80u;  // the BIOS exits before reading the source
+    if (w32) {
+        const uint32_t store = data_cycles(dst, 4, false);
+        const uint32_t load = block_cycles(src, 1);
+        cycles += 92u + (fill ? load + count * (6u + store)
+                              : count * (8u + load + store));
+    } else {
+        const uint32_t store = data_cycles(dst, 2, false);
+        const uint32_t load = data_cycles(src, 2, false);
+        cycles += 94u + (fill ? load + count * (7u + store)
+                              : count * (9u + load + store));
+    }
+    return cycles;
+}
+
+uint32_t cpu_fast_set_cycles(uint32_t src, uint32_t dst, uint32_t ctrl) {
+    const uint32_t count = ctrl & 0x1FFFFFu;
+    const bool fill = (ctrl >> 24) & 1u;
+    uint32_t cycles = 2u + return_refill_extra();
+    if (!count) return cycles + 82u;
+    const uint32_t blocks = (count + 7u) / 8u;
+    const uint32_t store = block_cycles(dst, 8);
+    if (fill) return cycles + 100u + data_cycles(src, 4, false) + blocks * (5u + store);
+    return cycles + 91u + blocks * (7u + block_cycles(src, 8) + store);
+}
 
 void do_cpu_set() {
     uint32_t src = R(0), dst = R(1), ctrl = R(2);
@@ -540,11 +616,17 @@ int dispatch(uint32_t swi) {
     }
     case SWI_GET_BIOS_CHECKSUM:
         setR(0, GBA_BIOS_CHECKSUM); setR(1, 1u); setR(3, SIZE_BIOS); break;
-    case SWI_CPU_SET:          do_cpu_set(); cost = 10 + (R(2) & 0x1FFFFF) * 2; break;
-    case SWI_CPU_FAST_SET:
-        if (!do_cpu_fast_set()) return 0;
-        cost = 10 + (((R(2) & 0x1FFFFF) + 7u) & ~7u) * 2;
+    case SWI_CPU_SET:
+        cost = cpu_set_cycles(R(0), R(1), R(2));
+        do_cpu_set();
         break;
+    case SWI_CPU_FAST_SET: {
+        // Priced before the service runs: it rewrites r0/r1 on the way out.
+        const uint32_t c = cpu_fast_set_cycles(R(0), R(1), R(2));
+        if (!do_cpu_fast_set()) return 0;
+        cost = c;
+        break;
+    }
     case SWI_BG_AFFINE_SET:    do_bg_affine_set(); cost = 10 + R(2) * 60; break;
     case SWI_OBJ_AFFINE_SET:   do_obj_affine_set(); cost = 10 + R(2) * 40; break;
     case SWI_BIT_UNPACK:       do_unBitPack(); break;

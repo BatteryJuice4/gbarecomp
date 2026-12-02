@@ -1360,6 +1360,12 @@ else()
     add_test(NAME bios_fast_set_contract COMMAND bios_fast_set_tests)
 endif()
 set_tests_properties(bios_fast_set_contract PROPERTIES SKIP_RETURN_CODE 77)
+# Native CpuSet/CpuFastSet cycle cost against mGBA-measured firmware timings.
+add_executable(bios_copy_timing_tests
+    tests/runtime/bios_copy_timing_test.cpp src/runtime/bios_hle.cpp
+    src/gba/gba_waitstates.cpp tests/runtime/bios_hle_test_stubs.cpp)
+target_include_directories(bios_copy_timing_tests PRIVATE src/runtime src/armv4t src/gba)
+add_test(NAME bios_copy_timing_tests COMMAND bios_copy_timing_tests)
 add_executable(bios_math_tests
     tests/runtime/bios_math_test.cpp src/runtime/bios_hle.cpp)
 target_include_directories(bios_math_tests PRIVATE src/runtime src/armv4t src/gba)
